@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.KidsLock" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:statusBarColor">#4F6DF5</item>
+        <item name="android:windowBackground">#F5F6FA</item>
+    </style>
+    <style name="Theme.KidsLock.Lock" parent="Theme.KidsLock">
+        <item name="android:windowBackground">#3A4FC4</item>
+        <item name="android:statusBarColor">#3A4FC4</item>
+        <item name="android:navigationBarColor">#3A4FC4</item>
+    </style>
+</resources>

@@ -1,0 +1,386 @@
+// 키즈락 부모 웹 (의존성 없음)
+const $ = (s, el = document) => el.querySelector(s);
+const app = $('#app');
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const DAYS = ['일', '월', '화', '수', '목', '금', '토'];
+let me = null, config = {}, timer = null;
+let editing = null;   // 규칙 편집 중인 기기 (자동 새로고침이 입력을 덮어쓰지 않게)
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    method: opts.method || (opts.body ? 'POST' : 'GET'),
+    headers: opts.body ? { 'Content-Type': 'application/json' } : {},
+    body: opts.body ? JSON.stringify(opts.body) : undefined,
+    credentials: 'same-origin',
+  });
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && !path.startsWith('/api/auth')) { me = null; render(); throw new Error(data.error || '로그인이 필요합니다'); }
+  if (!res.ok) throw new Error(data.error || `오류 (${res.status})`);
+  return data;
+}
+
+function toast(msg, err = false) {
+  const t = $('#toast');
+  t.textContent = msg; t.className = err ? 'err' : ''; t.hidden = false;
+  clearTimeout(toast.t); toast.t = setTimeout(() => (t.hidden = true), 2600);
+}
+const run = (fn) => async (...a) => { try { await fn(...a); } catch (e) { toast(e.message, true); } };
+
+const fmtMin = (sec) => {
+  const m = Math.round(sec / 60);
+  return m >= 60 ? `${Math.floor(m / 60)}시간 ${m % 60 ? (m % 60) + '분' : ''}`.trim() : `${m}분`;
+};
+const fmtTime = (t) => new Date(t).toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' });
+const ago = (t) => {
+  if (!t) return '연결 안 됨';
+  const s = (Date.now() - t) / 1000;
+  if (s < 90) return '지금 연결됨';
+  if (s < 3600) return `${Math.round(s / 60)}분 전`;
+  if (s < 86400) return `${Math.round(s / 3600)}시간 전`;
+  return new Date(t).toLocaleDateString('ko-KR');
+};
+const online = (d) => d.lastSeen && Date.now() - d.lastSeen < 3 * 60 * 1000;
+const platformName = (p) => (p === 'android' ? 'Android' : 'Windows PC');
+const modeBadge = (d) => {
+  if (d.grants.unlockUntil) return `<span class="badge ok">해제 중 ~${fmtTime(d.grants.unlockUntil)}</span>`;
+  return { normal: '<span class="badge">규칙대로</span>', whitelist: '<span class="badge warn">허용 앱만</span>', locked: '<span class="badge bad">잠금</span>' }[d.policy.mode] || '';
+};
+const reqText = (r) => r.kind === 'app' ? `"${esc(r.appLabel || r.app)}" 앱 ${r.minutes}분` : r.kind === 'unlock' ? `잠금 해제 ${r.minutes}분` : `${r.minutes}분 더`;
+const statusBadge = { pending: '<span class="badge warn">대기 중</span>', approved: '<span class="badge ok">승인</span>', denied: '<span class="badge gray">거절</span>', expired: '<span class="badge gray">만료</span>' };
+
+// ---------- 라우팅 ----------
+window.addEventListener('hashchange', () => { editing = null; render(); });
+document.querySelectorAll('[data-view]').forEach((b) => b.addEventListener('click', () => { location.hash = b.dataset.view === 'home' ? '#/' : `#/${b.dataset.view}`; }));
+$('#logout').addEventListener('click', run(async () => { await api('/api/auth/logout', { method: 'POST' }); me = null; render(); }));
+
+async function render() {
+  clearTimeout(timer);
+  $('#nav').hidden = !me;
+  if (!me) return renderAuth();
+  const h = location.hash;
+  document.querySelectorAll('[data-view]').forEach((b) => b.classList.toggle('on', (b.dataset.view === 'settings') === h.startsWith('#/settings')));
+  try {
+    if (h.startsWith('#/device/')) await renderDevice(Number(h.split('/')[2]));
+    else if (h.startsWith('#/settings')) await renderSettings();
+    else await renderHome();
+  } catch (e) { if (me) app.innerHTML = `<div class="card">${esc(e.message)}</div>`; }
+}
+
+// ---------- 로그인 / 가입 ----------
+function renderAuth(mode = 'login') {
+  app.innerHTML = `
+  <div class="auth card">
+    <div class="tabs seg"><button data-m="login" class="${mode === 'login' ? 'on' : ''}">로그인</button>
+    ${config.allowSignup ? `<button data-m="register" class="${mode === 'register' ? 'on' : ''}">회원가입</button>` : ''}</div>
+    <form id="authf">
+      <label class="field"><span>이메일</span><input name="email" type="email" required autocomplete="email"></label>
+      <label class="field"><span>비밀번호 ${mode === 'register' ? '(8자 이상)' : ''}</span><input name="password" type="password" required minlength="${mode === 'register' ? 8 : 1}" autocomplete="${mode === 'register' ? 'new-password' : 'current-password'}"></label>
+      ${mode === 'register' ? `
+      <label class="field"><span>부모 이름</span><input name="name" placeholder="예: 엄마"></label>
+      <label class="field"><span>휴대폰 번호 (조르기 문자를 받을 번호)</span><input name="phone" type="tel" placeholder="010-1234-5678" required></label>
+      <label class="field"><span>부모 PIN (숫자 4~8자리, 아이 기기에서 설정을 열 때 사용)</span><input name="pin" inputmode="numeric" pattern="\\d{4,8}" required></label>` : ''}
+      <button class="pri" style="width:100%">${mode === 'register' ? '가입하기' : '로그인'}</button>
+    </form>
+  </div>`;
+  app.querySelectorAll('[data-m]').forEach((b) => b.addEventListener('click', () => renderAuth(b.dataset.m)));
+  $('#authf').addEventListener('submit', run(async (e) => {
+    e.preventDefault();
+    const f = Object.fromEntries(new FormData(e.target));
+    me = await api(mode === 'register' ? '/api/auth/register' : '/api/auth/login', { body: f });
+    location.hash = '#/';
+    render();
+  }));
+}
+
+// ---------- 대시보드 ----------
+async function renderHome() {
+  const [devices, requests] = await Promise.all([api('/api/devices'), api('/api/requests')]);
+  const pending = requests.filter((r) => r.status === 'pending');
+  const recent = requests.filter((r) => r.status !== 'pending').slice(0, 6);
+  app.innerHTML = `
+    ${!me.phone || !me.hasPin ? `<div class="card" style="border-color:var(--warn)">⚠️ <a href="#/settings">설정</a>에서 ${!me.phone ? '휴대폰 번호' : ''}${!me.phone && !me.hasPin ? '와 ' : ''}${!me.hasPin ? '부모 PIN' : ''}을 등록해 주세요.</div>` : ''}
+    ${pending.length ? `<h1>🙏 조르기 ${pending.length}건</h1>${pending.map(reqCard).join('')}` : ''}
+    <div class="row between"><h1>아이 기기</h1><button class="pri" id="add">+ 기기 추가</button></div>
+    ${devices.length ? `<div class="grid">${devices.map(deviceCard).join('')}</div>`
+      : '<div class="card center muted">아직 기기가 없어요. <b>+ 기기 추가</b>를 눌러 아이의 Android 폰이나 PC 를 연결하세요.</div>'}
+    ${recent.length ? `<h2 style="margin-top:22px">최근 조르기</h2>${recent.map(reqCard).join('')}` : ''}`;
+  $('#add').addEventListener('click', addDevice);
+  bindReqCards();
+  app.querySelectorAll('[data-quick]').forEach((b) => b.addEventListener('click', run(async (e) => {
+    e.stopPropagation();
+    const [id, action, minutes] = b.dataset.quick.split(':');
+    await api(`/api/devices/${id}/actions`, { body: { action, minutes: Number(minutes) || undefined } });
+    toast('적용했어요. 기기에 곧 반영됩니다');
+    render();
+  })));
+  app.querySelectorAll('[data-open]').forEach((c) => c.addEventListener('click', () => (location.hash = `#/device/${c.dataset.open}`)));
+  timer = setTimeout(render, 10000);
+}
+
+function usageLine(d) {
+  const used = d.today.totalSeconds;
+  const limit = d.policy.dailyLimitMinutes;
+  if (limit === null || limit === undefined) return `<div>오늘 <b>${fmtMin(used)}</b> 사용 <span class="muted small">(제한 없음)</span></div>`;
+  const total = (limit + d.grants.extraMinutes) * 60;
+  const pct = total ? Math.min(100, (used / total) * 100) : 100;
+  return `<div>오늘 <b>${fmtMin(used)}</b> / ${fmtMin(total)} ${d.grants.extraMinutes ? `<span class="muted small">(+${d.grants.extraMinutes}분 추가)</span>` : ''}</div>
+    <div class="bar ${used >= total ? 'over' : ''}"><i style="width:${pct}%"></i></div>`;
+}
+
+function deviceCard(d) {
+  const st = d.status || {};
+  return `<div class="card" data-open="${d.id}" style="cursor:pointer">
+    <div class="row between"><b>${d.platform === 'android' ? '📱' : '💻'} ${esc(d.name)}</b>${modeBadge(d)}</div>
+    <div class="small muted">${platformName(d.platform)} · ${d.paired ? ago(d.lastSeen) : '<span class="badge warn">연결 대기</span>'}
+      ${st.protectionOff ? ' · <span class="badge bad">보호 기능 꺼짐</span>' : ''}</div>
+    ${d.paired ? `${usageLine(d)}
+      ${online(d) && st.currentApp ? `<div class="small">지금: ${esc(st.currentLabel || st.currentApp)} ${st.blocked ? '<span class="badge bad">차단됨</span>' : ''}</div>` : ''}
+      <div class="small muted">${d.today.apps.slice(0, 3).map((a) => `${esc(a.label || a.app)} ${fmtMin(a.seconds)}`).join(' · ')}</div>
+      <div class="row" style="margin-top:10px">
+        <button data-quick="${d.id}:lock">🔒 잠금</button>
+        <button data-quick="${d.id}:whitelist">허용 앱만</button>
+        <button data-quick="${d.id}:normal">규칙대로</button>
+        <button data-quick="${d.id}:addTime:30">+30분</button>
+        <button data-quick="${d.id}:unlock:60">1시간 해제</button>
+      </div>` : `<p class="small">아이 기기의 키즈락 앱에 이 코드를 입력하세요</p><div class="code">${d.pairCode || '만료'}</div>`}
+  </div>`;
+}
+
+function reqCard(r) {
+  return `<div class="card req ${r.status}">
+    <div class="row between"><div><b>${esc(r.deviceName)}</b> · ${reqText(r)}</div>${statusBadge[r.status] || ''}</div>
+    ${r.message ? `<div>💬 “${esc(r.message)}”</div>` : ''}
+    <div class="small muted">${new Date(r.createdAt).toLocaleString('ko-KR')}${r.sms?.startsWith('failed') ? ` · 문자 실패: ${esc(r.sms.slice(8))}` : ''}
+      ${r.status === 'approved' ? ` · ${r.decidedMinutes}분 승인` : ''}</div>
+    ${r.status === 'pending' ? `<div class="row" style="margin-top:8px">
+      <input type="number" min="1" max="600" value="${r.minutes}" style="width:80px" data-min="${r.id}"> 분
+      <button class="ok" data-approve="${r.id}">승인</button>
+      <button class="bad" data-deny="${r.id}">거절</button></div>` : ''}
+  </div>`;
+}
+
+function bindReqCards() {
+  app.querySelectorAll('[data-approve]').forEach((b) => b.addEventListener('click', run(async () => {
+    const minutes = Number($(`[data-min="${b.dataset.approve}"]`).value);
+    await api(`/api/requests/${b.dataset.approve}/decide`, { body: { approve: true, minutes } });
+    toast('승인했어요'); render();
+  })));
+  app.querySelectorAll('[data-deny]').forEach((b) => b.addEventListener('click', run(async () => {
+    await api(`/api/requests/${b.dataset.deny}/decide`, { body: { approve: false } });
+    toast('거절했어요'); render();
+  })));
+}
+
+async function addDevice() {
+  app.innerHTML = `<div class="card auth">
+    <h2>기기 추가</h2>
+    <label class="field"><span>기기 종류</span><select id="pf"><option value="android">Android 폰·태블릿</option><option value="windows">Windows PC</option></select></label>
+    <label class="field"><span>이름</span><input id="nm" placeholder="예: 민준이 폰"></label>
+    <div class="row"><button class="pri" id="mk">연결 코드 만들기</button><button id="cancel">취소</button></div>
+  </div>`;
+  $('#cancel').addEventListener('click', render);
+  $('#mk').addEventListener('click', run(async () => {
+    const d = await api('/api/devices', { body: { platform: $('#pf').value, name: $('#nm').value } });
+    location.hash = `#/device/${d.id}`;
+  }));
+}
+
+// ---------- 기기 상세 ----------
+async function renderDevice(id) {
+  const d = await api(`/api/devices/${id}`);
+  if (editing?.id !== id) editing = { id, policy: structuredClone(d.policy), dirty: false };
+  const p = editing.policy;
+  const st = d.status || {};
+  const knownApps = d.apps || [];
+  const labelOf = (a) => knownApps.find((k) => k.app === a)?.label || a;
+  const maxH = Math.max(1, ...d.history.map((h) => h.seconds));
+
+  app.innerHTML = `
+  <button class="back" id="back">← 대시보드</button>
+  <div class="card">
+    <div class="row between"><h1 style="margin:0">${d.platform === 'android' ? '📱' : '💻'} ${esc(d.name)}</h1>${modeBadge(d)}</div>
+    <div class="small muted">${platformName(d.platform)} · ${d.paired ? ago(d.lastSeen) : '연결 대기'}
+      ${st.appVersion ? ` · 앱 v${esc(st.appVersion)}` : ''}${st.protectionOff ? ' · <span class="badge bad">보호 기능 꺼짐: 기기에서 권한을 다시 켜 주세요</span>' : ''}</div>
+    ${!d.paired ? `<hr><p>아이 기기에서 키즈락 앱을 열고 <b>서버 주소</b>와 아래 <b>연결 코드</b>를 입력하세요 (30분간 유효).</p>
+      <div class="code">${d.pairCode || '만료됨'}</div><p class="small muted">서버 주소: ${esc(config.publicUrl)}</p>
+      <button id="newcode">새 코드 받기</button>` : `
+    <hr>${usageLine(d)}
+    <div class="row" style="margin-top:8px">
+      <button data-act="lock">🔒 지금 잠금</button><button data-act="whitelist">허용 앱만</button><button data-act="normal">규칙대로</button>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <input type="number" id="qm" value="30" min="1" max="1440" style="width:80px"> 분
+      <button data-act="addTime">시간 추가</button><button data-act="unlock">잠금 해제</button>
+      ${d.grants.unlockUntil || d.grants.appUnlocks.length ? '<button data-act="cancelUnlock" class="bad">해제 취소</button>' : ''}
+      ${d.grants.extraMinutes ? '<button data-act="resetExtra">추가 시간 취소</button>' : ''}
+    </div>
+    ${d.grants.appUnlocks.length ? `<div class="small" style="margin-top:6px">잠시 허용된 앱: ${d.grants.appUnlocks.map((a) => `${esc(labelOf(a.app))} ~${fmtTime(a.until)}`).join(', ')}</div>` : ''}`}
+  </div>
+
+  ${d.paired ? `
+  <div class="card">
+    <h2>오늘 사용량</h2>
+    ${d.today.apps.length ? `<ul class="apps">${d.today.apps.map((a) => `<li><span>${esc(a.label || a.app)} <span class="muted small">${esc(a.label ? a.app : '')}</span></span><b>${fmtMin(a.seconds)}</b></li>`).join('')}</ul>` : '<p class="muted">아직 기록이 없어요</p>'}
+    <h3>최근 2주</h3>
+    <div class="hist">${d.history.map((h) => `<div title="${h.date} ${fmtMin(h.seconds)}"><span>${Math.round(h.seconds / 60)}</span><i style="height:${(h.seconds / maxH) * 80}%"></i>${h.date.slice(8)}</div>`).join('') || '<span class="muted">기록 없음</span>'}</div>
+  </div>` : ''}
+
+  <div class="card" id="rules">
+    <div class="row between"><h2>규칙</h2><span class="small muted" id="dirty">${editing.dirty ? '저장하지 않은 변경이 있어요' : ''}</span></div>
+    <h3>기본 상태</h3>
+    <div class="seg" id="mode">${[['normal', '규칙대로'], ['whitelist', '허용 앱만'], ['locked', '잠금']].map(([v, t]) => `<button data-v="${v}" class="${p.mode === v ? 'on' : ''}">${t}</button>`).join('')}</div>
+    <p class="small muted">규칙대로: 아래 시간 제한·시간대를 따름 · 허용 앱만: '항상 허용' 앱만 실행 · 잠금: 모두 잠금 (항상 허용 앱·전화는 가능)</p>
+
+    <h3>하루 사용 시간</h3>
+    <div class="row"><label><input type="checkbox" id="nolimit" ${p.dailyLimitMinutes == null ? 'checked' : ''}> 제한 없음</label>
+      <input type="number" id="limit" min="0" max="1440" value="${p.dailyLimitMinutes ?? 120}" style="width:90px" ${p.dailyLimitMinutes == null ? 'disabled' : ''}> 분</div>
+
+    <h3>사용 가능한 시간대 <span class="muted small">(비우면 하루 종일)</span></h3>
+    <div id="sched">${p.schedule.map((s, i) => `<div class="sched" data-i="${i}">
+      <span class="days">${DAYS.map((n, di) => `<label><input type="checkbox" data-day="${di}" ${s.days.includes(di) ? 'checked' : ''}>${n}</label>`).join('')}</span>
+      <input type="time" data-k="start" value="${s.start}"> ~ <input type="time" data-k="end" value="${s.end === '24:00' ? '23:59' : s.end}">
+      <button class="bad" data-delsched="${i}">삭제</button></div>`).join('')}</div>
+    <button id="addsched">+ 시간대 추가</button>
+
+    <h3>항상 허용하는 앱 <span class="muted small">(잠금·시간 초과 때도 사용 가능, 사용 시간에 안 셈)</span></h3>
+    ${chips(p.allowedApps, 'allowedApps', labelOf)}
+    ${appAdder('allowedApps', knownApps, d.platform)}
+
+    <h3>항상 차단하는 앱</h3>
+    ${chips(p.blockedApps, 'blockedApps', labelOf)}
+    ${appAdder('blockedApps', knownApps, d.platform)}
+
+    <h3>앱별 하루 시간</h3>
+    <ul class="apps">${Object.entries(p.appLimits).map(([a, m]) => `<li><span>${esc(labelOf(a))}</span><span><input type="number" min="0" max="1440" value="${m}" data-applimit="${esc(a)}" style="width:80px"> 분 <button class="bad" data-dellimit="${esc(a)}">삭제</button></span></li>`).join('')}</ul>
+    ${appAdder('appLimits', knownApps, d.platform)}
+
+    ${d.platform === 'android' ? `<h3>보호</h3><label><input type="checkbox" id="blockSettings" ${p.blockSettings ? 'checked' : ''}> 설정 앱 차단 (아이가 키즈락 권한을 끄지 못하게. 부모 PIN 으로 잠시 열 수 있음)</label>` : ''}
+    <hr>
+    <div class="row"><button class="pri" id="save">규칙 저장</button><button id="revert">되돌리기</button></div>
+  </div>
+
+  <div class="card">
+    <h2>기기 관리</h2>
+    <div class="row"><input id="rename" value="${esc(d.name)}"><button id="dorename">이름 바꾸기</button>
+    ${d.paired ? '<button id="repair">다시 연결 (새 코드)</button>' : ''}<button class="bad" id="del">기기 삭제</button></div>
+  </div>`;
+
+  const markDirty = () => { editing.dirty = true; $('#dirty').textContent = '저장하지 않은 변경이 있어요'; };
+  const rerender = () => { markDirty(); renderDevice(id); };
+  $('#back').addEventListener('click', () => (location.hash = '#/'));
+  $('#newcode')?.addEventListener('click', run(async () => { await api(`/api/devices/${id}/pair-code`, { method: 'POST' }); render(); }));
+  app.querySelectorAll('[data-act]').forEach((b) => b.addEventListener('click', run(async () => {
+    await api(`/api/devices/${id}/actions`, { body: { action: b.dataset.act, minutes: Number($('#qm')?.value) || 30 } });
+    if (['lock', 'whitelist', 'normal'].includes(b.dataset.act) && !editing.dirty) editing = null;
+    toast('적용했어요. 기기에 곧 반영됩니다'); render();
+  })));
+
+  // 규칙 편집
+  $('#mode').querySelectorAll('button').forEach((b) => b.addEventListener('click', () => { p.mode = b.dataset.v; rerender(); }));
+  $('#nolimit').addEventListener('change', (e) => { p.dailyLimitMinutes = e.target.checked ? null : Number($('#limit').value) || 120; rerender(); });
+  $('#limit').addEventListener('input', (e) => { p.dailyLimitMinutes = Number(e.target.value); markDirty(); });
+  app.querySelectorAll('.sched').forEach((row) => {
+    const s = p.schedule[Number(row.dataset.i)];
+    row.querySelectorAll('[data-day]').forEach((c) => c.addEventListener('change', () => {
+      const day = Number(c.dataset.day);
+      s.days = c.checked ? [...new Set([...s.days, day])].sort() : s.days.filter((x) => x !== day);
+      markDirty();
+    }));
+    row.querySelectorAll('[data-k]').forEach((inp) => inp.addEventListener('change', () => {
+      s[inp.dataset.k] = inp.dataset.k === 'end' && inp.value === '23:59' ? '24:00' : inp.value;
+      markDirty();
+    }));
+  });
+  app.querySelectorAll('[data-delsched]').forEach((b) => b.addEventListener('click', () => { p.schedule.splice(Number(b.dataset.delsched), 1); rerender(); }));
+  $('#addsched').addEventListener('click', () => { p.schedule.push({ days: [1, 2, 3, 4, 5], start: '15:00', end: '21:00' }); rerender(); });
+  app.querySelectorAll('[data-delchip]').forEach((b) => b.addEventListener('click', () => {
+    const [key, a] = [b.dataset.key, b.dataset.delchip];
+    p[key] = p[key].filter((x) => x !== a); rerender();
+  }));
+  app.querySelectorAll('[data-adder]').forEach((box) => {
+    const key = box.dataset.adder;
+    box.querySelector('button').addEventListener('click', () => {
+      const a = (box.querySelector('input').value || box.querySelector('select').value).trim();
+      if (!a) return toast('앱을 고르거나 입력하세요', true);
+      if (key === 'appLimits') p.appLimits[a] = Number(box.querySelector('[data-mins]').value) || 60;
+      else if (!p[key].includes(a)) p[key].push(a);
+      rerender();
+    });
+  });
+  app.querySelectorAll('[data-applimit]').forEach((inp) => inp.addEventListener('input', () => { p.appLimits[inp.dataset.applimit] = Number(inp.value); markDirty(); }));
+  app.querySelectorAll('[data-dellimit]').forEach((b) => b.addEventListener('click', () => { delete p.appLimits[b.dataset.dellimit]; rerender(); }));
+  $('#blockSettings')?.addEventListener('change', (e) => { p.blockSettings = e.target.checked; markDirty(); });
+  $('#save').addEventListener('click', run(async () => {
+    const saved = await api(`/api/devices/${id}`, { method: 'PUT', body: { policy: p } });
+    editing = { id, policy: structuredClone(saved.policy), dirty: false };
+    toast('규칙을 저장했어요'); render();
+  }));
+  $('#revert').addEventListener('click', () => { editing = null; render(); });
+
+  // 관리
+  $('#dorename').addEventListener('click', run(async () => { await api(`/api/devices/${id}`, { method: 'PUT', body: { name: $('#rename').value } }); toast('바꿨어요'); render(); }));
+  $('#repair')?.addEventListener('click', run(async () => {
+    if (!confirm('새 연결 코드를 만들까요? (기존 연결은 새 기기가 연결될 때까지 유지됩니다)')) return;
+    await api(`/api/devices/${id}/pair-code`, { method: 'POST' }); render();
+  }));
+  $('#del').addEventListener('click', run(async () => {
+    if (!confirm(`'${d.name}' 기기를 삭제할까요? 기록도 모두 지워집니다.`)) return;
+    await api(`/api/devices/${id}`, { method: 'DELETE' }); location.hash = '#/';
+  }));
+  if (!editing.dirty) timer = setTimeout(render, 15000);
+}
+
+function chips(list, key, labelOf) {
+  if (!list.length) return '<div class="small muted">없음</div>';
+  return `<div class="chips">${list.map((a) => `<span class="chip" title="${esc(a)}">${esc(labelOf(a))}<button data-key="${key}" data-delchip="${esc(a)}">×</button></span>`).join('')}</div>`;
+}
+
+function appAdder(key, knownApps, platform) {
+  return `<div class="row" data-adder="${key}" style="margin-top:4px">
+    <select style="max-width:240px"><option value="">기기에서 본 앱 고르기…</option>${knownApps.map((a) => `<option value="${esc(a.app)}">${esc(a.label || a.app)}</option>`).join('')}</select>
+    <input placeholder="${platform === 'android' ? '또는 패키지명 (com.example.app)' : '또는 실행 파일 (game.exe)'}" style="max-width:220px">
+    ${key === 'appLimits' ? '<input type="number" data-mins value="60" min="0" max="1440" style="width:70px"> 분' : ''}
+    <button>추가</button></div>`;
+}
+
+// ---------- 설정 ----------
+async function renderSettings() {
+  me = await api('/api/me');
+  app.innerHTML = `
+  <div class="card auth" style="margin-top:0">
+    <h2>부모 정보</h2>
+    <form id="mef">
+      <label class="field"><span>이름</span><input name="name" value="${esc(me.name)}"></label>
+      <label class="field"><span>휴대폰 번호 (조르기 문자를 받을 번호)</span><input name="phone" type="tel" value="${esc(me.phone)}"></label>
+      <label class="field"><span>부모 PIN ${me.hasPin ? '(설정됨 · 바꿀 때만 입력)' : '(아직 없음)'}</span><input name="pin" inputmode="numeric" pattern="\\d{4,8}" placeholder="숫자 4~8자리"></label>
+      <label class="field"><span>시간대</span><input name="tz" value="${esc(me.tz)}"></label>
+      <button class="pri">저장</button>
+    </form>
+    <hr>
+    <h2>비밀번호 변경</h2>
+    <form id="pwf">
+      <label class="field"><span>현재 비밀번호</span><input name="password" type="password" required autocomplete="current-password"></label>
+      <label class="field"><span>새 비밀번호</span><input name="newPassword" type="password" minlength="8" required autocomplete="new-password"></label>
+      <button>변경</button>
+    </form>
+    <hr>
+    <p class="small muted">계정: ${esc(me.email)}<br>서버 문자 발송: ${config.sms === 'none' ? '꺼짐 (Android 는 아이 폰의 문자로 보냄, PC 조르기는 이 웹에서만 보임)' : esc(config.sms)}</p>
+  </div>`;
+  $('#mef').addEventListener('submit', run(async (e) => {
+    e.preventDefault();
+    me = await api('/api/me', { method: 'PUT', body: Object.fromEntries(new FormData(e.target)) });
+    toast('저장했어요'); render();
+  }));
+  $('#pwf').addEventListener('submit', run(async (e) => {
+    e.preventDefault();
+    await api('/api/me', { method: 'PUT', body: Object.fromEntries(new FormData(e.target)) });
+    toast('비밀번호를 바꿨어요'); e.target.reset();
+  }));
+}
+
+// ---------- 시작 ----------
+(async () => {
+  config = await fetch('/api/config').then((r) => r.json()).catch(() => ({}));
+  try { me = await api('/api/me'); } catch { me = null; }
+  render();
+})();

@@ -1,0 +1,16 @@
+services:
+  kidslock:
+    build: .
+    image: kidslock-server
+    container_name: kidslock
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      PUBLIC_URL: ${PUBLIC_URL:-https://kidslock.begentgroup.com}
+    ports:
+      - "127.0.0.1:${HOST_PORT:-8110}:3000"
+    volumes:
+      - kidslock-data:/data
+
+volumes:
+  kidslock-data:

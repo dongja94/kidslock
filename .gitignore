@@ -1,0 +1,20 @@
+# 비밀값·서명 키는 저장소에 넣지 않는다
+.env
+*.jks
+*.keystore
+*-release.properties
+local.properties
+
+# 빌드 결과
+android/.gradle/
+android/build/
+android/app/build/
+android/.kotlin/
+pc/KidsLock/bin/
+pc/KidsLock/obj/
+pc/publish/
+server/node_modules/
+server/data/
+.idea/
+*.iml
+*.user

@@ -1,0 +1,16 @@
+{
+  "name": "kidslock-server",
+  "version": "1.0.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "description": "키즈락 서버: 부모 웹사이트(규칙 설정·조르기 승인) + 아이 기기(Android·PC) API + SMS 발송 (의존성 없음, Node 24)",
+  "scripts": {
+    "start": "node --no-warnings=ExperimentalWarning src/index.js",
+    "dev": "node --no-warnings=ExperimentalWarning --watch src/index.js",
+    "test": "node --no-warnings=ExperimentalWarning --test test/*.test.js"
+  },
+  "engines": {
+    "node": ">=24"
+  }
+}
