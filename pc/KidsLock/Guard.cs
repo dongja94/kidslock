@@ -65,7 +65,8 @@ public class Guard : ApplicationContext
         if (exe == Tracker.Desktop)
         {
             var r = Rules.DeviceReason(State, CountedSeconds(), Now, Config.Today(), local);
-            return new(r == Reason.None, r);
+            // '허용 앱만'에서는 바탕 화면·시작 메뉴를 열어 둬야 허용된 앱을 실행할 수 있다
+            return new(r == Reason.None || r == Reason.Whitelist, r == Reason.Whitelist ? Reason.None : r);
         }
         return Rules.Check(exe, State, Tracker.Usage.TryGetValue(exe, out var s) ? s : 0, CountedSeconds(), Now, Config.Today(), local);
     }

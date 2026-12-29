@@ -77,8 +77,14 @@ class GuardService : LifecycleService() {
     private suspend fun sync() {
         try {
             val json = api.policy()
+            val before = prefs.policy()?.version
             prefs.policyJson = json.toString()
             val s = PolicyState.parse(json)
+            // 부모가 웹에서 규칙·잠금을 바꾸면 기기의 관리 모드(제한 멈춤)를 끝내 바로 반영한다
+            if (before != null && s.version > before && prefs.adminUntil > System.currentTimeMillis()) {
+                prefs.adminUntil = 0
+                lastReport = 0   // 바뀐 상태를 곧 웹에 알림
+            }
             prefs.deviceName = s.deviceName
             notifyDecisions(s)
             Guard.setPolicy(this, s)
@@ -131,6 +137,7 @@ class GuardService : LifecycleService() {
                     .put("usage", Device.hasUsageAccess(this)).put("accessibility", Device.hasAccessibility(this))
                     .put("overlay", Device.hasOverlay(this)).put("admin", Device.isAdmin(this)).put("sms", Device.hasSms(this)))
                 .put("adminMode", prefs.adminUntil > System.currentTimeMillis())
+                .put("adminUntil", prefs.adminUntil)
                 .put("appVersion", BuildConfig.VERSION_NAME)
                 .put("model", "${Build.MANUFACTURER} ${Build.MODEL}"))
         // 설치 앱 목록은 하루 한 번 (부모가 웹에서 허용/차단 앱을 고를 수 있게)

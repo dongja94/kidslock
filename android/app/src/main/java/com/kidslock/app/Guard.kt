@@ -77,6 +77,8 @@ object Guard {
         val today = Device.today()
         if (pkg in Device.homePackages(ctx)) {
             val r = Rules.deviceReason(s, counted, serverNow, today, cal)
+            // '허용 앱만'에서는 홈 화면·앱 목록을 열어 둬야 허용된 앱을 실행할 수 있다
+            if (r == Reason.WHITELIST) return Decision(true, Reason.NONE)
             return Decision(r == Reason.NONE, r)
         }
         return Rules.check(pkg, s, (usage[pkg] ?: 0) / 1000, counted, serverNow, today, cal, Device.isSettings(pkg))

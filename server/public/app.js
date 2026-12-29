@@ -141,12 +141,23 @@ function usageLine(d) {
     <div class="bar ${used >= total ? 'over' : ''}"><i style="width:${pct}%"></i></div>`;
 }
 
+function adminOn(d) {
+  const st = d.status || {};
+  if (!st.adminMode || !online(d)) return false;
+  return !st.adminUntil || st.adminUntil > Date.now();
+}
+function adminBadge(d) {
+  if (!adminOn(d)) return '';
+  const until = d.status.adminUntil ? ` ~${fmtTime(d.status.adminUntil)}` : '';
+  return ` · <span class="badge warn">관리 모드 (제한 멈춤${until})</span>`;
+}
+
 function deviceCard(d) {
   const st = d.status || {};
   return `<div class="card" data-open="${d.id}" style="cursor:pointer">
     <div class="row between"><b>${d.platform === 'android' ? '📱' : '💻'} ${esc(d.name)}</b>${modeBadge(d)}</div>
     <div class="small muted">${platformName(d.platform)} · ${d.paired ? ago(d.lastSeen) : '<span class="badge warn">연결 대기</span>'}
-      ${st.protectionOff ? ' · <span class="badge bad">보호 기능 꺼짐</span>' : ''}</div>
+      ${st.protectionOff ? ' · <span class="badge bad">보호 기능 꺼짐</span>' : ''}${adminBadge(d)}</div>
     ${d.paired ? `${usageLine(d)}
       ${online(d) && st.currentApp ? `<div class="small">지금: ${esc(st.currentLabel || st.currentApp)} ${st.blocked ? '<span class="badge bad">차단됨</span>' : ''}</div>` : ''}
       <div class="small muted">${d.today.apps.slice(0, 3).map((a) => `${esc(a.label || a.app)} ${fmtMin(a.seconds)}`).join(' · ')}</div>
@@ -186,6 +197,7 @@ function bindReqCards() {
 }
 
 async function addDevice() {
+  clearTimeout(timer);   // 입력하는 동안 대시보드 자동 새로 고침이 화면을 덮지 않게
   app.innerHTML = `<div class="card auth">
     <h2>기기 추가</h2>
     <label class="field"><span>기기 종류</span><select id="pf"><option value="android">Android 폰·태블릿</option><option value="windows">Windows PC</option></select></label>
@@ -214,7 +226,8 @@ async function renderDevice(id) {
   <div class="card">
     <div class="row between"><h1 style="margin:0">${d.platform === 'android' ? '📱' : '💻'} ${esc(d.name)}</h1>${modeBadge(d)}</div>
     <div class="small muted">${platformName(d.platform)} · ${d.paired ? ago(d.lastSeen) : '연결 대기'}
-      ${st.appVersion ? ` · 앱 v${esc(st.appVersion)}` : ''}${st.protectionOff ? ' · <span class="badge bad">보호 기능 꺼짐: 기기에서 권한을 다시 켜 주세요</span>' : ''}</div>
+      ${st.appVersion ? ` · 앱 v${esc(st.appVersion)}` : ''}${st.protectionOff ? ' · <span class="badge bad">보호 기능 꺼짐: 기기에서 권한을 다시 켜 주세요</span>' : ''}${adminBadge(d)}</div>
+    ${adminOn(d) ? '<p class="small">기기에서 부모 PIN 으로 연 <b>관리 모드</b>라 제한이 잠시 멈춰 있어요. 여기서 규칙을 저장하거나 잠금·해제 버튼을 누르면 관리 모드가 끝나고 바로 적용돼요.</p>' : ''}
     ${!d.paired ? `<hr><p>아이 기기에서 키즈락 앱을 열고 <b>서버 주소</b>와 아래 <b>연결 코드</b>를 입력하세요 (30분간 유효).</p>
       <div class="code">${d.pairCode || '만료됨'}</div><p class="small muted">서버 주소: ${esc(config.publicUrl)}</p>
       <button id="newcode">새 코드 받기</button>` : `
@@ -285,11 +298,18 @@ async function renderDevice(id) {
   $('#newcode')?.addEventListener('click', run(async () => { await api(`/api/devices/${id}/pair-code`, { method: 'POST' }); render(); }));
   app.querySelectorAll('[data-act]').forEach((b) => b.addEventListener('click', run(async () => {
     await api(`/api/devices/${id}/actions`, { body: { action: b.dataset.act, minutes: Number($('#qm')?.value) || 30 } });
-    if (['lock', 'whitelist', 'normal'].includes(b.dataset.act) && !editing.dirty) editing = null;
+    // 잠금·허용 앱만·규칙대로는 규칙의 '기본 상태'를 바꾼다. 편집 중인 규칙에도 반영해야
+    // 나중에 '규칙 저장'을 눌렀을 때 예전 상태로 되돌아가지 않는다.
+    const modeOf = { lock: 'locked', whitelist: 'whitelist', normal: 'normal' }[b.dataset.act];
+    if (modeOf) { if (editing.dirty) editing.policy.mode = modeOf; else editing = null; }
     toast('적용했어요. 기기에 곧 반영됩니다'); render();
   })));
 
-  // 규칙 편집
+  // 규칙 편집: 뭔가 고르거나 입력하기 시작하면 자동 새로 고침을 멈춘다
+  $('#rules').addEventListener('input', () => clearTimeout(timer));
+  $('#rules').addEventListener('focusin', () => clearTimeout(timer));
+  $('#rename')?.addEventListener('focusin', () => clearTimeout(timer));
+  $('#qm')?.addEventListener('focusin', () => clearTimeout(timer));
   $('#mode').querySelectorAll('button').forEach((b) => b.addEventListener('click', () => { p.mode = b.dataset.v; rerender(); }));
   $('#nolimit').addEventListener('change', (e) => { p.dailyLimitMinutes = e.target.checked ? null : Number($('#limit').value) || 120; rerender(); });
   $('#limit').addEventListener('input', (e) => { p.dailyLimitMinutes = Number(e.target.value); markDirty(); });
