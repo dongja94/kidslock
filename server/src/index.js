@@ -1,5 +1,5 @@
 // 키즈락 서버
-//  - 부모 웹: 회원가입·로그인 → 아이 기기 추가(연결 코드) → 규칙 설정, 사용량 확인, 조르기 승인/거절, 즉시 잠금·해제
+//  - 부모 웹: Begent 계정(SSO, sso.begentgroup.com)으로 로그인 → 아이 기기 추가(연결 코드) → 규칙 설정, 사용량 확인, 조르기 승인/거절, 즉시 잠금·해제
 //  - 아이 기기(Android·Windows): 연결 코드로 등록 → 규칙을 주기적으로 받아 기기에서 직접 제한 → 사용량 보고 → 조르기
 //  - 조르기: 서버가 부모에게 SMS(승인 링크 /r/<토큰>) 발송. 서버 SMS 가 꺼져 있으면 Android 기기가 직접 문자를 보냄
 import http from 'node:http';
@@ -10,11 +10,16 @@ import {
   defaultPolicy, cleanPolicy, clampInt,
 } from './db.js';
 import { sendSms, smsEnabled, smsProvider, normalizePhone } from './sms.js';
+import * as sso from './sso.js';
 
 const PORT = Number(process.env.PORT) || 3000;
 const PUBLIC_URL = (process.env.PUBLIC_URL || `http://localhost:${PORT}`).replace(/\/$/, '');
 const COOKIE_SECURE = PUBLIC_URL.startsWith('https://');
 const ALLOW_SIGNUP = process.env.ALLOW_SIGNUP !== 'false';
+// Begent SSO: SSO_CLIENT_ID 가 있으면 켜짐. 켜지면 이메일·비밀번호 로그인/가입은 막는다 (LOCAL_LOGIN=true 로 비상 허용)
+const SSO_ON = !!process.env.SSO_CLIENT_ID;
+const LOCAL_LOGIN = process.env.LOCAL_LOGIN ? process.env.LOCAL_LOGIN === 'true' : !SSO_ON;
+const SSO_REDIRECT = `${PUBLIC_URL}/auth/sso/callback`;   // SSO 에 등록한 값과 같아야 한다
 const SESSION_MS = 90 * 24 * 3600 * 1000;
 const PAIR_MS = 30 * 60 * 1000;
 const REQUEST_TTL = 24 * 3600 * 1000;
@@ -39,6 +44,11 @@ const q = {
   updateParent: db.prepare('UPDATE parents SET name = ?, phone = ?, tz = ? WHERE id = ?'),
   setParentPin: db.prepare('UPDATE parents SET pin_salt = ?, pin_hash = ? WHERE id = ?'),
   setParentPw: db.prepare('UPDATE parents SET pw = ? WHERE id = ?'),
+  parentBySub: db.prepare('SELECT * FROM parents WHERE sso_sub = ?'),
+  insertSsoParent: db.prepare("INSERT INTO parents (email, pw, name, sso_sub, created_at) VALUES (?, '!sso', ?, ?, ?)"),
+  syncSsoParent: db.prepare('UPDATE parents SET email = ?, name = CASE WHEN ? <> \'\' THEN ? ELSE name END WHERE id = ?'),
+  deleteParent: db.prepare('DELETE FROM parents WHERE id = ?'),
+  deleteSessionsOf: db.prepare('DELETE FROM sessions WHERE parent_id = ?'),
 
   session: db.prepare('SELECT p.* FROM sessions s JOIN parents p ON p.id = s.parent_id WHERE s.hash = ? AND s.expires_at > ?'),
   insertSession: db.prepare('INSERT INTO sessions (hash, parent_id, expires_at) VALUES (?, ?, ?)'),
@@ -165,7 +175,8 @@ function startSession(res, parentId) {
 
 // ---------- 표현 ----------
 const publicParent = (p) => ({
-  id: p.id, email: p.email, name: p.name, phone: p.phone, tz: p.tz, hasPin: !!p.pin_hash,
+  id: p.id, email: p.email.startsWith('sso:') ? '' : p.email, name: p.name, phone: p.phone, tz: p.tz,
+  hasPin: !!p.pin_hash, sso: !!p.sso_sub,
 });
 
 function grantsOf(d, parent) {
@@ -253,11 +264,14 @@ const routes = [];
 const route = (method, pattern, handler) => routes.push({ method, re: new RegExp(`^${pattern}$`), handler });
 
 // 설정 정보 (로그인 전에도)
-route('GET', '/api/config', () => ({ allowSignup: ALLOW_SIGNUP, sms: smsProvider(), publicUrl: PUBLIC_URL }));
+route('GET', '/api/config', () => ({
+  allowSignup: ALLOW_SIGNUP && LOCAL_LOGIN, localLogin: LOCAL_LOGIN, sso: SSO_ON,
+  ssoAccountUrl: SSO_ON ? sso.ssoAccountUrl : null, sms: smsProvider(), publicUrl: PUBLIC_URL,
+}));
 
 // --- 부모 계정 ---
 route('POST', '/api/auth/register', async (req, res) => {
-  if (!ALLOW_SIGNUP) fail(403, '회원가입이 닫혀 있습니다');
+  if (!ALLOW_SIGNUP || !LOCAL_LOGIN) fail(403, 'Begent 계정으로 로그인해 주세요');
   limit(`reg:${clientIp(req)}`, 10, 3600 * 1000);
   const b = await readJson(req);
   const email = String(b.email || '').trim().toLowerCase();
@@ -276,6 +290,7 @@ route('POST', '/api/auth/register', async (req, res) => {
 });
 
 route('POST', '/api/auth/login', async (req, res) => {
+  if (!LOCAL_LOGIN) fail(403, 'Begent 계정으로 로그인해 주세요');
   limit(`login:${clientIp(req)}`, 20, 15 * 60 * 1000);
   const b = await readJson(req);
   const p = q.parentByEmail.get(String(b.email || '').trim().toLowerCase());
@@ -288,7 +303,8 @@ route('POST', '/api/auth/logout', (req, res) => {
   const tok = cookies(req).ks;
   if (tok) q.deleteSession.run(hashToken(tok));
   res.setHeader('Set-Cookie', `ks=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${COOKIE_SECURE ? '; Secure' : ''}`);
-  return { ok: true };
+  // SSO 세션도 끊는다 (프런트가 redirect 로 이동)
+  return { ok: true, redirect: SSO_ON ? sso.logoutUrl(`${PUBLIC_URL}/`) : null };
 });
 
 route('GET', '/api/me', (req) => publicParent(needParent(req)));
@@ -307,6 +323,7 @@ route('PUT', '/api/me', async (req) => {
     q.setParentPin.run(salt, pinHash(b.pin, salt), p.id);
   }
   if (b.newPassword) {
+    if (!LOCAL_LOGIN || p.pw === '!sso') fail(400, '비밀번호는 Begent 계정 관리에서 바꿔 주세요');
     if (!verifyPassword(String(b.password || ''), p.pw)) fail(400, '현재 비밀번호가 맞지 않습니다');
     if (String(b.newPassword).length < 8) fail(400, '비밀번호는 8자 이상이어야 합니다');
     q.setParentPw.run(hashPassword(String(b.newPassword)), p.id);
@@ -548,6 +565,75 @@ route('POST', '/api/device/requests/(\\d+)/sms', async (req, res, [id]) => {
   return { ok: true };
 });
 
+// ---------- Begent SSO (웹 로그인) ----------
+const TX_COOKIE = (v, maxAge) => `sso_tx=${v}; Path=/auth/sso; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${COOKIE_SECURE ? '; Secure' : ''}`;
+
+function redirect(res, location, cookies = []) {
+  res.writeHead(302, { Location: location, 'Cache-Control': 'no-store', ...(cookies.length ? { 'Set-Cookie': cookies } : {}) });
+  res.end();
+}
+
+function ssoStart(req, res, url) {
+  if (!SSO_ON) fail(404, 'SSO 가 설정되지 않았습니다');
+  const { url: to, txCookie } = sso.startLogin({ redirectUri: SSO_REDIRECT, returnTo: url.searchParams.get('return') || '/' });
+  redirect(res, to, [TX_COOKIE(txCookie, 600)]);
+}
+
+// SSO 사용자 → 부모 계정 (처음이면 새로 만든다. 이메일이 같다고 기존 계정에 자동 연결하지 않음)
+function parentFromClaims(c) {
+  const name = String(c.name || c.preferred_username || '').slice(0, 50);
+  let email = String(c.email || '').trim().toLowerCase();
+  const p = q.parentBySub.get(c.sub);
+  if (p) {
+    if (!EMAIL_RE.test(email) || (q.parentByEmail.get(email) && q.parentByEmail.get(email).id !== p.id)) email = p.email;
+    q.syncSsoParent.run(email, name, name, p.id);
+    return { parent: q.parentById.get(p.id), isNew: false };
+  }
+  if (!EMAIL_RE.test(email) || q.parentByEmail.get(email)) email = `sso:${c.sub}`;
+  const r = q.insertSsoParent.run(email, name, c.sub, now());
+  return { parent: q.parentById.get(Number(r.lastInsertRowid)), isNew: true };
+}
+
+async function ssoCallback(req, res, url) {
+  if (!SSO_ON) fail(404, 'SSO 가 설정되지 않았습니다');
+  try {
+    const { claims, returnTo } = await sso.finishLogin({
+      query: Object.fromEntries(url.searchParams), txCookie: cookies(req).sso_tx, redirectUri: SSO_REDIRECT,
+    });
+    const { parent, isNew } = parentFromClaims(claims);
+    startSession(res, parent.id);
+    const sessionCookie = res.getHeader('Set-Cookie');
+    // 처음이면 조르기 문자를 받을 전화번호와 부모 PIN 부터 정하게 한다
+    const to = isNew || !parent.phone || !parent.pin_hash ? '/#/settings?welcome=1' : returnTo;
+    redirect(res, to, [sessionCookie, TX_COOKIE('', 0)]);
+  } catch (e) {
+    res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8', 'Set-Cookie': TX_COOKIE('', 0) });
+    res.end(`<!DOCTYPE html><meta charset="utf-8"><title>키즈락</title><p style="font-family:sans-serif">로그인하지 못했습니다: ${String(e.message).replace(/[<>&"]/g, '')}</p><p><a href="/auth/sso/start">다시 시도</a></p>`);
+  }
+}
+
+// SSO 웹훅: 탈퇴·정보수정·로그아웃 (서명으로 인증)
+async function ssoWebhook(req, res) {
+  const chunks = [];
+  for await (const c of req) chunks.push(c);
+  let ev;
+  try { ev = sso.verifyWebhook(Buffer.concat(chunks).toString('utf8'), req.headers['x-sso-signature']); } catch {
+    res.writeHead(401); return res.end();
+  }
+  const p = ev?.data?.sub && q.parentBySub.get(ev.data.sub);
+  if (p) {
+    if (ev.type === 'user.deleted') {
+      q.deleteParent.run(p.id);   // 세션·기기·기록이 함께 지워지고, 아이 기기는 다음 동기화 때 연결이 풀린다
+      console.log(`SSO 탈퇴: 부모 ${p.id} 삭제`);
+    } else if (ev.type === 'user.updated') {
+      parentFromClaims({ ...ev.data, sub: ev.data.sub });
+    } else if (ev.type === 'user.logout') {
+      q.deleteSessionsOf.run(p.id);
+    }
+  }
+  res.writeHead(200); res.end();
+}
+
 // ---------- 정적 파일 ----------
 function serveStatic(req, res, pathname) {
   let file;
@@ -590,6 +676,9 @@ export const server = http.createServer(async (req, res) => {
       fail(404, '없는 API 입니다');
     }
     if (req.method === 'GET' && url.pathname === '/healthz') return send(res, 200, 'ok');
+    if (req.method === 'GET' && url.pathname === '/auth/sso/start') return ssoStart(req, res, url);
+    if (req.method === 'GET' && url.pathname === '/auth/sso/callback') return await ssoCallback(req, res, url);
+    if (req.method === 'POST' && url.pathname === '/auth/sso/webhook') return await ssoWebhook(req, res);
     if (req.method === 'GET' && serveStatic(req, res, url.pathname)) return;
     send(res, 404, 'Not found');
   } catch (e) {
@@ -599,5 +688,5 @@ export const server = http.createServer(async (req, res) => {
 });
 
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(import.meta.filename)) {
-  server.listen(PORT, () => console.log(`키즈락 서버: ${PUBLIC_URL} (포트 ${PORT}, SMS: ${smsProvider()})`));
+  server.listen(PORT, () => console.log(`키즈락 서버: ${PUBLIC_URL} (포트 ${PORT}, SMS: ${smsProvider()}, SSO: ${SSO_ON ? 'on' : 'off'}, 로컬 로그인: ${LOCAL_LOGIN ? 'on' : 'off'})`));
 }

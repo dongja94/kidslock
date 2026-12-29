@@ -87,6 +87,12 @@ CREATE INDEX IF NOT EXISTS requests_device ON requests(device_id, created_at);
 CREATE INDEX IF NOT EXISTS grants_device ON grants(device_id);
 `);
 
+// Begent SSO: parents.sso_sub (SSO 의 영구 사용자 ID) — 없으면 추가
+if (!db.prepare('PRAGMA table_info(parents)').all().some((c) => c.name === 'sso_sub')) {
+  db.exec('ALTER TABLE parents ADD COLUMN sso_sub TEXT');
+}
+db.exec('CREATE UNIQUE INDEX IF NOT EXISTS parents_sso_sub ON parents(sso_sub) WHERE sso_sub IS NOT NULL');
+
 export const now = () => Date.now();
 
 // ---------- 비밀값 ----------

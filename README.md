@@ -35,7 +35,7 @@
 ```bash
 cd server
 npm start                      # http://localhost:3000  (개발)
-npm test                       # 전체 흐름 테스트
+npm test                       # 전체 흐름 + SSO 로그인 테스트
 ```
 
 운영 (Docker, studynote 와 같은 방식):
@@ -52,6 +52,15 @@ docker compose up -d --build   # 127.0.0.1:8110
 - 데이터: docker 볼륨 `kidslock_kidslock-data`
 - 업데이트: `tar czf - --exclude=data --exclude=.env . | ssh guest 'sudo tar xzf - -C /opt/kidslock --no-same-owner'` 후 `cd /opt/kidslock && sudo docker compose up -d --build`
 
+### 부모 로그인: Begent 계정(SSO)
+
+부모 웹사이트는 [Begent SSO](https://sso.begentgroup.com) 로 로그인합니다 (OIDC, Authorization Code + PKCE). 연동 방식은 SSO 연동 가이드(<https://sso.begentgroup.com/docs/integration>)를 따릅니다.
+- `.env` 에 `SSO_CLIENT_ID`·`SSO_CLIENT_SECRET`·`SSO_WEBHOOK_SECRET` 이 있으면 켜지고, 이메일·비밀번호 가입/로그인은 막힙니다 (비상용 `LOCAL_LOGIN=true`). 없으면(개발·테스트) 이메일·비밀번호로 로그인합니다.
+- 라우트: `GET /auth/sso/start` → SSO → `GET /auth/sso/callback` (처음이면 부모 계정 생성) · `POST /auth/sso/webhook` (탈퇴 시 부모 계정과 기기·기록 삭제, 정보 수정 반영, 통합 로그아웃)
+- 이름·이메일·비밀번호 변경과 탈퇴는 Begent 계정 관리(<https://sso.begentgroup.com/account>)에서 합니다.
+- 아이 기기는 SSO 와 무관하게 연결 코드 + 기기 토큰으로 인증합니다.
+- SSO client `kidslock` 등록: redirect `https://kidslock.begentgroup.com/auth/sso/callback`, webhook `https://kidslock.begentgroup.com/auth/sso/webhook`. 비밀 값은 서버의 `/opt/kidslock/.env`(root, 600)에만 있습니다.
+
 ### SMS 설정 (`.env`)
 
 | `SMS_PROVIDER` | 동작 |
@@ -63,7 +72,7 @@ docker compose up -d --build   # 127.0.0.1:8110
 
 ## 2. 부모: 웹사이트에서 준비
 
-1. 웹사이트에서 회원가입 (휴대폰 번호 = 조르기 문자를 받을 번호, 부모 PIN = 아이 기기에서 설정을 열 때 쓰는 번호)
+1. 웹사이트에서 **Begent 계정으로 로그인** (계정이 없으면 로그인 화면에서 가입). 처음 들어오면 휴대폰 번호(조르기 문자를 받을 번호)와 부모 PIN(아이 기기에서 설정을 열 때 쓰는 번호)을 정합니다
 2. **+ 기기 추가** → Android 또는 Windows PC 선택 → 6자리 연결 코드가 나옴 (30분간 유효)
 3. 기기를 연결한 뒤 기기 화면에서 규칙을 정하고 **규칙 저장**
 

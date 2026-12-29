@@ -51,7 +51,12 @@ const statusBadge = { pending: '<span class="badge warn">대기 중</span>', app
 // ---------- 라우팅 ----------
 window.addEventListener('hashchange', () => { editing = null; render(); });
 document.querySelectorAll('[data-view]').forEach((b) => b.addEventListener('click', () => { location.hash = b.dataset.view === 'home' ? '#/' : `#/${b.dataset.view}`; }));
-$('#logout').addEventListener('click', run(async () => { await api('/api/auth/logout', { method: 'POST' }); me = null; render(); }));
+$('#logout').addEventListener('click', run(async () => {
+  const r = await api('/api/auth/logout', { method: 'POST' });
+  me = null;
+  if (r.redirect) location.href = r.redirect;   // Begent 계정(SSO)에서도 로그아웃
+  else render();
+}));
 
 async function render() {
   clearTimeout(timer);
@@ -68,7 +73,16 @@ async function render() {
 
 // ---------- 로그인 / 가입 ----------
 function renderAuth(mode = 'login') {
-  app.innerHTML = `
+  const ssoBox = config.sso ? `
+  <div class="auth card center">
+    <img src="/icon.svg" alt="" width="64" height="64">
+    <h1>키즈락 부모 관리</h1>
+    <p class="muted">아이의 폰·PC 사용 시간을 관리하고, 조르기를 승인해요.</p>
+    <a class="btn pri" href="/auth/sso/start" style="display:block;padding:12px;text-decoration:none">Begent 계정으로 로그인</a>
+    <p class="small muted" style="margin-top:12px">계정이 없으면 로그인 화면에서 가입할 수 있어요.</p>
+  </div>` : '';
+  if (config.sso && !config.localLogin) { app.innerHTML = ssoBox; return; }
+  app.innerHTML = ssoBox + `
   <div class="auth card">
     <div class="tabs seg"><button data-m="login" class="${mode === 'login' ? 'on' : ''}">로그인</button>
     ${config.allowSignup ? `<button data-m="register" class="${mode === 'register' ? 'on' : ''}">회원가입</button>` : ''}</div>
@@ -346,8 +360,11 @@ function appAdder(key, knownApps, platform) {
 // ---------- 설정 ----------
 async function renderSettings() {
   me = await api('/api/me');
+  const welcome = location.hash.includes('welcome=1');
+  const ssoAccount = me.sso || !config.localLogin;
   app.innerHTML = `
   <div class="card auth" style="margin-top:0">
+    ${welcome ? `<div class="card" style="border-color:var(--pri);background:var(--pri-weak)">👋 환영해요! 먼저 <b>조르기 문자를 받을 휴대폰 번호</b>와 아이 기기에서 쓸 <b>부모 PIN</b> 을 정해 주세요.</div>` : ''}
     <h2>부모 정보</h2>
     <form id="mef">
       <label class="field"><span>이름</span><input name="name" value="${esc(me.name)}"></label>
@@ -357,21 +374,26 @@ async function renderSettings() {
       <button class="pri">저장</button>
     </form>
     <hr>
+    ${ssoAccount ? `<h2>계정</h2>
+    <p>Begent 계정${me.email ? ` (${esc(me.email)})` : ''} 으로 로그인했어요.</p>
+    <a class="btn" href="${esc(config.ssoAccountUrl || 'https://sso.begentgroup.com/account')}" target="_blank" rel="noopener">Begent 계정 관리</a>
+    <p class="small muted">이름·이메일·비밀번호 변경과 탈퇴는 Begent 계정에서 해요. Begent 계정을 탈퇴하면 키즈락의 기기·기록도 지워집니다.</p>` : `
     <h2>비밀번호 변경</h2>
     <form id="pwf">
       <label class="field"><span>현재 비밀번호</span><input name="password" type="password" required autocomplete="current-password"></label>
       <label class="field"><span>새 비밀번호</span><input name="newPassword" type="password" minlength="8" required autocomplete="new-password"></label>
       <button>변경</button>
-    </form>
+    </form>`}
     <hr>
-    <p class="small muted">계정: ${esc(me.email)}<br>서버 문자 발송: ${config.sms === 'none' ? '꺼짐 (Android 는 아이 폰의 문자로 보냄, PC 조르기는 이 웹에서만 보임)' : esc(config.sms)}</p>
+    <p class="small muted">${me.email ? `계정: ${esc(me.email)}<br>` : ''}서버 문자 발송: ${config.sms === 'none' ? '꺼짐 (Android 는 아이 폰의 문자로 보냄, PC 조르기는 이 웹에서만 보임)' : esc(config.sms)}</p>
   </div>`;
   $('#mef').addEventListener('submit', run(async (e) => {
     e.preventDefault();
     me = await api('/api/me', { method: 'PUT', body: Object.fromEntries(new FormData(e.target)) });
-    toast('저장했어요'); render();
+    toast('저장했어요');
+    if (welcome && me.phone && me.hasPin) location.hash = '#/'; else render();
   }));
-  $('#pwf').addEventListener('submit', run(async (e) => {
+  $('#pwf')?.addEventListener('submit', run(async (e) => {
     e.preventDefault();
     await api('/api/me', { method: 'PUT', body: Object.fromEntries(new FormData(e.target)) });
     toast('비밀번호를 바꿨어요'); e.target.reset();
