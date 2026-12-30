@@ -426,20 +426,25 @@ async function renderDevice(id) {
 const mediaStatus = {
   pending: '<span class="badge warn">아이 응답 대기</span>', recording: '<span class="badge warn">녹화 중</span>',
   uploaded: '<span class="badge ok">도착</span>', denied: '<span class="badge gray">아이가 거절</span>', expired: '<span class="badge gray">만료</span>',
+  cancelled: '<span class="badge gray">취소함</span>',
 };
+let mediaTimer = null;
 function renderMediaCard(id) {
   const wrap = $('#mediawrap');
   if (wrap.dataset.dev !== String(id)) {
     wrap.dataset.dev = String(id);
     wrap.innerHTML = `<div class="card">
       <div class="row between"><h2 style="margin:0">🎤 음성 · 영상</h2>
-        <div class="row"><button data-media="audio">음성 요청</button><button data-media="video">영상 요청</button></div></div>
+        <div class="row">
+          <select id="msec" title="최대 녹화 시간"><option value="15">15초</option><option value="30" selected>30초</option><option value="60">60초 (음성만)</option></select>
+          <button data-media="audio">음성 요청</button><button data-media="video">영상 요청</button></div></div>
       <p class="small muted">요청하면 아이 폰에 팝업이 떠요. 아이가 <b>승인</b>해야 녹음·녹화되고, 아이가 보내기 전에 확인·취소할 수 있어요.</p>
       <div id="medialist"><p class="muted small">불러오는 중…</p></div>
     </div>`;
     wrap.querySelectorAll('[data-media]').forEach((b) => b.addEventListener('click', run(async () => {
       const kind = b.dataset.media;
-      await api(`/api/devices/${id}/media`, { body: { kind } });
+      const maxSeconds = Number($('#msec').value) || 30;   // 영상은 서버에서 최대 30초로 맞춤
+      await api(`/api/devices/${id}/media`, { body: { kind, maxSeconds } });
       toast(`아이 폰에 ${kind === 'video' ? '영상' : '음성'}을 요청했어요. 아이가 승인하면 올라와요`);
       loadMedia(id, true);
     })));
@@ -448,10 +453,13 @@ function renderMediaCard(id) {
 }
 
 async function loadMedia(id, force = false) {
+  clearTimeout(mediaTimer);
   let list;
   try { list = await api(`/api/devices/${id}/media`); } catch { return; }
   const box = $('#medialist');
   if (!box || $('#mediawrap')?.dataset.dev !== String(id)) return;   // 그사이 다른 화면으로 감
+  // 아이 응답을 기다리는 중이면 (규칙 편집 중이라 화면 새로 고침이 멈춰도) 5초마다 확인
+  if (list.some((m) => m.status === 'pending' || m.status === 'recording')) mediaTimer = setTimeout(() => loadMedia(id), 5000);
   const sig = list.map((m) => `${m.id}:${m.status}`).join(',');
   if (!force && sig === box.dataset.sig) return;
   // 부모가 재생 중이면 끊지 않도록 다음 새로 고침으로 미룬다
@@ -471,8 +479,16 @@ async function loadMedia(id, force = false) {
       ${m.note ? `<div class="small">💬 ${esc(m.note)}</div>` : ''}
       ${player}
       ${m.status === 'uploaded' ? `<div class="row" style="margin-top:6px"><a class="btn small" href="${esc(m.url)}" download>내려받기</a><button class="bad small" data-delmedia="${m.id}">삭제</button></div>` : ''}
+      ${m.status === 'pending' || m.status === 'recording' ? `<div class="row" style="margin-top:6px"><button class="small" data-cancelmedia="${m.id}">요청 취소</button>
+        <span class="small muted">${m.status === 'recording' ? '아이가 승인했어요. 녹화를 끝내면 올라와요' : '아이 폰에 팝업이 떴어요 (최대 30초 걸릴 수 있어요)'}</span></div>` : ''}
     </div>`;
   }).join('');
+  box.querySelectorAll('[data-cancelmedia]').forEach((b) => b.addEventListener('click', run(async () => {
+    if (!confirm('이 요청을 취소할까요? 아이 폰의 팝업도 닫혀요.')) return;
+    await api(`/api/media/${b.dataset.cancelmedia}/cancel`, { method: 'POST' });
+    toast('취소했어요');
+    loadMedia(id, true);
+  })));
   box.querySelectorAll('[data-delmedia]').forEach((b) => b.addEventListener('click', run(async () => {
     if (!confirm('이 기록을 삭제할까요?')) return;
     await api(`/api/media/${b.dataset.delmedia}`, { method: 'DELETE' });

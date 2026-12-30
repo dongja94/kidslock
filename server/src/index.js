@@ -133,6 +133,7 @@ const q = {
   denyMedia: db.prepare("UPDATE media_requests SET status = 'denied', decided_at = ?, note = ? WHERE id = ? AND status IN ('pending', 'recording')"),
   uploadMedia: db.prepare("UPDATE media_requests SET status = 'uploaded', file = ?, mime = ?, bytes = ?, seconds = ?, uploaded_at = ? WHERE id = ? AND status IN ('pending', 'recording')"),
   deleteMedia: db.prepare('DELETE FROM media_requests WHERE id = ?'),
+  cancelMedia: db.prepare("UPDATE media_requests SET status = 'cancelled', decided_at = ?, note = ? WHERE id = ? AND status IN ('pending', 'recording')"),
   expireMedia: db.prepare("UPDATE media_requests SET status = 'expired' WHERE status IN ('pending', 'recording') AND COALESCE(decided_at, created_at) < ?"),
   oldMedia: db.prepare('SELECT file FROM media_requests WHERE created_at < ? AND file IS NOT NULL'),
   purgeMedia: db.prepare('DELETE FROM media_requests WHERE created_at < ?'),
@@ -614,6 +615,13 @@ route('GET', '/api/devices/(\\d+)/media', (req, res, [id]) => {
   const { d } = ownDevice(req, id);
   q.expireMedia.run(now() - MEDIA_PENDING_TTL);
   return q.mediaOfDevice.all(d.id).map(publicMedia);
+});
+
+// 진행 중인 요청 취소 (아이가 응답 없이 나가 버려서 '녹화 중'으로 남은 경우 등)
+route('POST', '/api/media/(\\d+)/cancel', (req, res, [id]) => {
+  const { p, m } = viewableMedia(req, id);
+  if (!q.cancelMedia.run(now(), `${parentLabel(p)} 님이 취소`, m.id).changes) fail(409, '이미 끝난 요청입니다');
+  return publicMedia(q.mediaById.get(m.id));
 });
 
 route('DELETE', '/api/media/(\\d+)', (req, res, [id]) => {

@@ -134,6 +134,20 @@ test('음성·영상 요청', async () => {
   // 녹화가 끝났으니 다시 요청 가능
   assert.equal((await mom(`/api/devices/${id}/media`, { body: { kind: 'audio' } })).status, 200);
 
+  // 부모가 진행 중인 요청을 취소 → 아이 폰 목록에서 빠지고, 업로드는 거부, 새 요청 가능
+  const mid5 = (await mom(`/api/devices/${id}/media`, { body: { kind: 'video' } })).data.id;
+  await dev(`/api/device/media/${mid5}/decide`, { token, body: { approve: true } });
+  assert.equal((await mom(`/api/devices/${id}/media`, { body: { kind: 'audio' } })).status, 409);
+  r = await mom(`/api/media/${mid5}/cancel`, { method: 'POST' });
+  assert.equal(r.status, 200);
+  assert.equal(r.data.status, 'cancelled');
+  assert.equal((await mom(`/api/media/${mid5}/cancel`, { method: 'POST' })).status, 409);
+  r = await dev('/api/device/policy', { token });
+  assert.ok(!r.data.mediaRequests.some((x) => x.id === mid5));
+  r = await dev(`/api/device/media/${mid5}/upload?seconds=3`, { token, raw: Buffer.from('0123'), type: 'video/mp4' });
+  assert.equal(r.status, 409);
+  assert.equal((await other(`/api/media/${mid5}/cancel`, { method: 'POST' })).status, 404);
+
   // PC 는 요청 불가
   r = await mom('/api/devices', { body: { platform: 'windows', name: 'PC' } });
   assert.equal((await mom(`/api/devices/${r.data.id}/media`, { body: { kind: 'audio' } })).status, 400);

@@ -5,6 +5,8 @@ import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
+import android.provider.Settings
 import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.os.Build
@@ -53,6 +55,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -70,6 +73,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -84,7 +89,8 @@ import kotlin.coroutines.resumeWithException
  * 부모가 음성·영상을 요청하면 뜨는 화면.
  * 아이가 '승인'을 눌러야 녹음·녹화가 시작되고, 녹화 중임이 화면에 분명히 보인다.
  * 아이는 거절하거나, 녹화한 것을 직접 들어보고/보고 다시 찍거나 보내지 않을 수 있다.
- * 보내지 않고 화면을 닫으면 '거절'로 처리한다.
+ * 보내지 않고 화면을 닫으면(뒤로 가기) '거절'로 처리한다. 홈 버튼으로 나가면 요청은 그대로 두고,
+ * 알림을 남겨 두어 다시 들어올 수 있게 한다. 부모가 웹에서 취소하면 팝업이 닫힌다.
  */
 class MediaRequestActivity : ComponentActivity() {
     private var reqId by mutableLongStateOf(0L)
@@ -92,6 +98,7 @@ class MediaRequestActivity : ComponentActivity() {
     private var maxSeconds by mutableIntStateOf(15)
     private var phaseNow = "consent"   // 지금 화면 단계 (새 요청이 왔을 때·닫힐 때 판단용)
     private var resolved = false        // 보냈거나 거절했음
+    private var openedAt = 0L           // 이 요청을 연 시각 (그 뒤에 받은 규칙에 요청이 없으면 취소된 것)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -117,8 +124,13 @@ class MediaRequestActivity : ComponentActivity() {
         maxSeconds = i.getIntExtra(EXTRA_MAX, 15).coerceIn(5, 60)
         phaseNow = "consent"
         resolved = false
-        getSystemService(NotificationManager::class.java).cancel(GuardService.mediaNotifyId(id))
+        openedAt = System.currentTimeMillis()
         return true
+    }
+
+    /** 요청이 끝났을 때만 알림을 지운다 (홈 버튼으로 나가도 알림으로 돌아올 수 있게) */
+    private fun cancelNotice(id: Long = reqId) {
+        getSystemService(NotificationManager::class.java).cancel(GuardService.mediaNotifyId(id))
     }
 
     override fun onDestroy() {
@@ -129,6 +141,7 @@ class MediaRequestActivity : ComponentActivity() {
         if (!resolved && id != 0L && phaseNow != "sending") {
             val api = Api(Prefs(applicationContext))
             appScope.launch { runCatching { api.mediaDecide(id, false, "아이가 창을 닫음") } }
+            cancelNotice(id)
         }
         if (phaseNow != "sending") cleanupFiles(keep = null)
     }
@@ -149,7 +162,22 @@ class MediaRequestActivity : ComponentActivity() {
         var error by remember { mutableStateOf<String?>(null) }
         var recordedFile by remember { mutableStateOf<File?>(null) }
         var recordedSeconds by remember { mutableIntStateOf(0) }
+        var permBlocked by remember { mutableStateOf(false) }   // '다시 묻지 않음'으로 거절됨
         SideEffect { phaseNow = phase }
+
+        // 부모가 웹에서 취소했거나 시간이 지나 만료됐으면 (화면을 연 뒤 받은 규칙에 이 요청이 없음) 닫는다
+        val ui by Guard.ui.collectAsState()
+        LaunchedEffect(ui.lastSync) {
+            val s = ui.policy ?: return@LaunchedEffect
+            if (resolved || phase == "sending" || phase == "expired" || ui.lastSync <= openedAt) return@LaunchedEffect
+            if (s.mediaRequests.none { it.id == id }) {
+                resolved = true
+                cancelNotice(id)
+                cleanupFiles(keep = null)
+                error = "부모님이 요청을 취소했거나 시간이 지나서 끝났어요"
+                phase = "expired"
+            }
+        }
 
         fun neededPerms(): Array<String> =
             if (isVideo) arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO) else arrayOf(Manifest.permission.RECORD_AUDIO)
@@ -162,7 +190,13 @@ class MediaRequestActivity : ComponentActivity() {
         }
         val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { grants ->
             if (grants.values.all { it }) startFlow()
-            else { error = "녹화하려면 ${if (isVideo) "카메라·마이크" else "마이크"} 권한이 필요해요"; phase = "consent" }
+            else {
+                // 다시 묻지 않음으로 거절된 권한은 설정에서만 켤 수 있다
+                permBlocked = grants.filterValues { !it }.keys.any { !shouldShowRequestPermissionRationale(it) }
+                error = "녹화하려면 ${if (isVideo) "카메라·마이크" else "마이크"} 권한이 필요해요" +
+                    if (permBlocked) ". 설정에서 권한을 켜야 해요 (설정이 막혀 있으면 부모님 PIN 이 필요해요)" else ""
+                phase = "consent"
+            }
         }
         fun approve() {
             error = null
@@ -171,6 +205,7 @@ class MediaRequestActivity : ComponentActivity() {
         fun deny() {
             resolved = true
             appScope.launch { runCatching { api.mediaDecide(id, false) } }   // 화면이 닫혀도 끝까지 보냄
+            cancelNotice(id)
             cleanupFiles(keep = null)
             Toast.makeText(this, "보내지 않았어요", Toast.LENGTH_SHORT).show()
             finish()
@@ -185,13 +220,14 @@ class MediaRequestActivity : ComponentActivity() {
                     file.delete()
                     withContext(Dispatchers.Main) {
                         resolved = true
+                        cancelNotice(id)
                         Toast.makeText(app, "${if (isVideo) "영상" else "음성"}을 보냈어요", Toast.LENGTH_LONG).show()
                         if (!isDestroyed) finish()
                     }
                 } catch (e: Exception) {
                     withContext(Dispatchers.Main) {
                         val expired = e is ApiException && e.status == 409
-                        if (expired) { resolved = true; file.delete() }
+                        if (expired) { resolved = true; file.delete(); cancelNotice(id) }
                         error = if (expired) "요청 시간이 지나서 보낼 수 없어요. 부모님께 다시 요청해 달라고 하세요" else (e.message ?: "보내지 못했어요")
                         phase = if (expired) "expired" else "review"
                     }
@@ -225,6 +261,15 @@ class MediaRequestActivity : ComponentActivity() {
                                 color = Color.White.copy(alpha = .9f), textAlign = TextAlign.Center,
                             )
                             error?.let { Text(it, color = Color(0xFFFFD2D2), modifier = Modifier.padding(top = 10.dp)) }
+                            if (permBlocked) OutlinedButton(
+                                onClick = {
+                                    runCatching {
+                                        startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+                                    }
+                                    permBlocked = false   // 돌아와서 다시 '승인'을 누르면 권한을 다시 확인
+                                },
+                                modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
+                            ) { Text("설정에서 권한 켜기", color = Color.White) }
                             Button(
                                 onClick = { approve() },
                                 colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = LockBg),
@@ -286,6 +331,8 @@ class MediaRequestActivity : ComponentActivity() {
         }
 
         DisposableEffect(Unit) { onDispose { runCatching { recorder?.release() }; stopPlay() } }
+        // 홈 버튼 등으로 화면을 떠나면 녹음을 멈춘다 (보이지 않는 곳에서 녹음되지 않게). 돌아오면 들어보고 정함
+        LifecycleEventEffect(Lifecycle.Event.ON_STOP) { finishRecording(); stopPlay() }
         LaunchedEffect(phase) {
             if (phase != "recording") return@LaunchedEffect
             elapsed = 0
@@ -424,7 +471,9 @@ class MediaRequestActivity : ComponentActivity() {
                                     recording = pending.start(ContextCompat.getMainExecutor(context)) { ev ->
                                         if (ev is VideoRecordEvent.Finalize) {
                                             recording = null
-                                            val ok = !ev.hasError() || ev.error == VideoRecordEvent.Finalize.ERROR_DURATION_LIMIT_REACHED
+                                            // 시간이 다 됐거나, 화면을 떠나 카메라가 꺼진 경우도 찍힌 만큼은 쓴다
+                                            val ok = !ev.hasError() || ev.error == VideoRecordEvent.Finalize.ERROR_DURATION_LIMIT_REACHED ||
+                                                ev.error == VideoRecordEvent.Finalize.ERROR_SOURCE_INACTIVE
                                             if (ok && f.length() > 0) onRecorded(f, elapsed.coerceIn(1, maxSeconds))
                                             else {
                                                 f.delete()

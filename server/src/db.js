@@ -130,7 +130,7 @@ CREATE TABLE IF NOT EXISTS media_requests (
   device_id INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
   kind TEXT NOT NULL,                       -- audio | video
   max_seconds INTEGER NOT NULL DEFAULT 15,  -- 최대 녹음 길이
-  status TEXT NOT NULL DEFAULT 'pending',   -- pending | recording(승인·녹음중) | uploaded | denied | expired
+  status TEXT NOT NULL DEFAULT 'pending',   -- pending | recording(승인·녹음중) | uploaded | denied | expired | cancelled(부모 취소)
   requested_by INTEGER REFERENCES parents(id) ON DELETE SET NULL,
   file TEXT,                                -- 올라온 파일 이름 (DATA/media/<file>)
   mime TEXT NOT NULL DEFAULT '',

@@ -34,7 +34,8 @@ class GuardService : LifecycleService() {
     private var locateNow = false
     private var locJob: Job? = null
     private var fgWithLocation: Boolean? = null
-    private val launchedMedia = HashSet<Long>()
+    private val launchedMedia = HashSet<Long>()   // 팝업을 띄운 요청
+    private val notifiedMedia = HashSet<Long>()   // 알림을 띄운 요청
 
     override fun onCreate() {
         super.onCreate()
@@ -133,34 +134,41 @@ class GuardService : LifecycleService() {
         }
     }
 
-    // 부모가 음성·영상을 요청하면 아이에게 팝업(동의 화면)을 띄운다. 녹음·녹화는 아이가 승인해야 시작된다.
+    // 부모가 음성·영상을 요청하면 아이에게 알림과 팝업(동의 화면)을 띄운다. 녹음·녹화는 아이가 승인해야 시작된다.
+    //  - 알림은 요청이 끝날 때(보냄·거절·취소·만료)까지 남겨 둔다: 아이가 홈 버튼으로 나가도 알림으로 다시 들어올 수 있게
+    //  - 팝업은 화면이 켜져 있고 잠금이 풀려 있을 때만 바로 띄운다 (꺼져 있으면 알림만, 켜진 뒤 다음 동기화 때 팝업)
     private fun maybeLaunchMedia(s: PolicyState) {
-        val req = s.mediaRequests.lastOrNull { it.id !in launchedMedia } ?: return   // 가장 최근 요청
-        launchedMedia.add(req.id)
-        runCatching {
-            startActivity(
-                Intent(this, MediaRequestActivity::class.java)
-                    .putExtra(MediaRequestActivity.EXTRA_ID, req.id)
-                    .putExtra(MediaRequestActivity.EXTRA_KIND, req.kind)
-                    .putExtra(MediaRequestActivity.EXTRA_MAX, req.maxSeconds)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NO_ANIMATION),
+        val nm = getSystemService(NotificationManager::class.java)
+        val active = s.mediaRequests.map { it.id }.toSet()
+        // 끝난 요청의 알림은 지운다
+        notifiedMedia.filter { it !in active }.forEach { nm.cancel(mediaNotifyId(it)); notifiedMedia.remove(it) }
+
+        val req = s.mediaRequests.lastOrNull() ?: return   // 가장 최근 요청
+        val intent = Intent(this, MediaRequestActivity::class.java)
+            .putExtra(MediaRequestActivity.EXTRA_ID, req.id)
+            .putExtra(MediaRequestActivity.EXTRA_KIND, req.kind)
+            .putExtra(MediaRequestActivity.EXTRA_MAX, req.maxSeconds)
+        if (req.id !in notifiedMedia) {
+            notifiedMedia.add(req.id)
+            val pi = PendingIntent.getActivity(
+                this, 2000 + (req.id % 100_000).toInt(), Intent(intent).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            nm.notify(
+                mediaNotifyId(req.id),
+                NotificationCompat.Builder(this, CHANNEL_REQUEST).setSmallIcon(R.drawable.ic_notify)
+                    .setContentTitle(if (req.kind == "video") "부모님이 영상을 보내달래요" else "부모님이 음성을 보내달래요")
+                    .setContentText("눌러서 보낼지 정하세요 (승인해야 녹화돼요)")
+                    .setPriority(NotificationCompat.PRIORITY_HIGH).setAutoCancel(false).setContentIntent(pi).build(),
             )
         }
-        // 백그라운드 실행이 막힌 경우를 대비해 알림도 남긴다 (누르면 팝업이 열림)
-        val pi = PendingIntent.getActivity(
-            this, 2000 + req.id.toInt(),
-            Intent(this, MediaRequestActivity::class.java)
-                .putExtra(MediaRequestActivity.EXTRA_ID, req.id).putExtra(MediaRequestActivity.EXTRA_KIND, req.kind)
-                .putExtra(MediaRequestActivity.EXTRA_MAX, req.maxSeconds).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-        )
-        getSystemService(NotificationManager::class.java).notify(
-            mediaNotifyId(req.id),
-            NotificationCompat.Builder(this, CHANNEL_REQUEST).setSmallIcon(R.drawable.ic_notify)
-                .setContentTitle(if (req.kind == "video") "부모님이 영상을 보내달래요" else "부모님이 음성을 보내달래요")
-                .setContentText("눌러서 보낼지 정하세요 (승인해야 녹화돼요)")
-                .setPriority(NotificationCompat.PRIORITY_HIGH).setAutoCancel(true).setContentIntent(pi).build(),
-        )
+        if (req.id in launchedMedia) return
+        val keyguard = getSystemService(android.app.KeyguardManager::class.java)
+        if (!Device.isInteractive(this) || keyguard.isKeyguardLocked) return
+        launchedMedia.add(req.id)
+        runCatching {
+            startActivity(Intent(intent).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NO_ANIMATION))
+        }
     }
 
     private fun notifyDecisions(s: PolicyState) {
