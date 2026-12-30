@@ -29,6 +29,8 @@ data class RequestInfo(
     val status: String, val decidedMinutes: Int?, val note: String, val createdAt: Long,
 )
 
+data class MediaRequest(val id: Long, val kind: String, val maxSeconds: Int, val createdAt: Long)
+
 data class PolicyState(
     val version: Long,
     val deviceName: String,
@@ -40,6 +42,7 @@ data class PolicyState(
     val pinHash: String,
     val serverSms: Boolean,
     val requests: List<RequestInfo>,
+    val mediaRequests: List<MediaRequest>,
     val serverTimeOffset: Long,   // 서버 시각 - 기기 시각
 ) {
     companion object {
@@ -85,6 +88,9 @@ data class PolicyState(
                         decidedMinutes = if (it.isNull("decidedMinutes")) null else it.optInt("decidedMinutes"),
                         note = it.optString("note"), createdAt = it.optLong("createdAt"),
                     )
+                },
+                mediaRequests = json.optJSONArray("mediaRequests").objects().map {
+                    MediaRequest(id = it.optLong("id"), kind = it.optString("kind"), maxSeconds = it.optInt("max_seconds", 15), createdAt = it.optLong("created_at"))
                 },
                 serverTimeOffset = json.optLong("serverTime", System.currentTimeMillis()) - System.currentTimeMillis(),
             )

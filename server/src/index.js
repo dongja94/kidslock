@@ -6,7 +6,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-  db, now, hashPassword, verifyPassword, newToken, hashToken, pinHash, dateIn,
+  DATA, db, now, hashPassword, verifyPassword, newToken, hashToken, pinHash, dateIn,
   defaultPolicy, cleanPolicy, clampInt,
 } from './db.js';
 import { sendSms, smsEnabled, smsProvider, normalizePhone } from './sms.js';
@@ -22,7 +22,17 @@ const LOCAL_LOGIN = process.env.LOCAL_LOGIN ? process.env.LOCAL_LOGIN === 'true'
 const SSO_REDIRECT = `${PUBLIC_URL}/auth/sso/callback`;   // SSO 에 등록한 값과 같아야 한다
 const SESSION_MS = 90 * 24 * 3600 * 1000;
 const PAIR_MS = 30 * 60 * 1000;
+const SHARE_MS = 3 * 24 * 3600 * 1000;   // 공유 초대 링크 유효 시간
 const REQUEST_TTL = 24 * 3600 * 1000;
+const LOCATION_KEEP = 30 * 24 * 3600 * 1000;   // 위치 기록 보관 기간
+const MEDIA_KEEP = 7 * 24 * 3600 * 1000;       // 음성·영상 보관 기간
+const MEDIA_PENDING_TTL = 10 * 60 * 1000;      // 아이가 응답 안 하면 만료
+const MEDIA = path.join(DATA, 'media');
+fs.mkdirSync(MEDIA, { recursive: true });
+const MEDIA_LIMIT = { audio: 15 * 1024 * 1024, video: 100 * 1024 * 1024 };   // 업로드 최대 크기
+const MEDIA_MAX_SECONDS = { audio: 60, video: 30 };
+// 구글 지도: 키가 있으면 Maps JavaScript API 로 이동 경로까지, 없으면 키 없는 구글 지도 임베드로 현재 위치만
+const GOOGLE_MAPS_API_KEY = process.env.GOOGLE_MAPS_API_KEY || '';
 const PUBLIC = path.join(import.meta.dirname, '..', 'public');
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
@@ -56,7 +66,17 @@ const q = {
   purgeSessions: db.prepare('DELETE FROM sessions WHERE expires_at < ?'),
 
   devicesOf: db.prepare('SELECT * FROM devices WHERE parent_id = ? ORDER BY id'),
-  deviceOf: db.prepare('SELECT * FROM devices WHERE id = ? AND parent_id = ?'),
+  // 내가 만들었거나 공유받은 기기
+  deviceOf: db.prepare('SELECT * FROM devices WHERE id = ? AND (parent_id = ? OR id IN (SELECT device_id FROM device_shares WHERE parent_id = ?))'),
+  devicesVisible: db.prepare('SELECT * FROM devices WHERE (parent_id = ? OR id IN (SELECT device_id FROM device_shares WHERE parent_id = ?)) ORDER BY id'),
+  sharesOf: db.prepare('SELECT p.id, p.name, p.email, s.created_at FROM device_shares s JOIN parents p ON p.id = s.parent_id WHERE s.device_id = ? ORDER BY s.created_at'),
+  shareCount: db.prepare('SELECT COUNT(*) AS n FROM device_shares WHERE device_id = ?'),
+  insertShare: db.prepare('INSERT OR IGNORE INTO device_shares (device_id, parent_id, created_at) VALUES (?, ?, ?)'),
+  deleteShare: db.prepare('DELETE FROM device_shares WHERE device_id = ? AND parent_id = ?'),
+  insertInvite: db.prepare('INSERT INTO share_invites (token_hash, device_id, created_by, expires_at) VALUES (?, ?, ?, ?)'),
+  inviteByHash: db.prepare('SELECT * FROM share_invites WHERE token_hash = ? AND expires_at > ?'),
+  deleteInvite: db.prepare('DELETE FROM share_invites WHERE token_hash = ?'),
+  purgeInvites: db.prepare('DELETE FROM share_invites WHERE expires_at < ?'),
   deviceById: db.prepare('SELECT * FROM devices WHERE id = ?'),
   deviceByToken: db.prepare('SELECT * FROM devices WHERE token_hash = ?'),
   deviceByPair: db.prepare('SELECT * FROM devices WHERE pair_code = ? AND pair_expires > ?'),
@@ -95,8 +115,30 @@ const q = {
   expireRequests: db.prepare("UPDATE requests SET status = 'expired' WHERE status = 'pending' AND created_at < ?"),
   lastRequestOf: db.prepare('SELECT MAX(created_at) AS t FROM requests WHERE device_id = ?'),
   recentRequestsOfDevice: db.prepare('SELECT * FROM requests WHERE device_id = ? ORDER BY id DESC LIMIT ?'),
+  insertLocation: db.prepare('INSERT OR IGNORE INTO locations (device_id, at, lat, lng, accuracy, created_at) VALUES (?, ?, ?, ?, ?, ?)'),
+  lastLocation: db.prepare('SELECT at, lat, lng, accuracy FROM locations WHERE device_id = ? ORDER BY at DESC LIMIT 1'),
+  locationsBetween: db.prepare('SELECT at, lat, lng, accuracy FROM locations WHERE device_id = ? AND at >= ? AND at < ? ORDER BY at'),
+  purgeLocations: db.prepare('DELETE FROM locations WHERE at < ?'),
+  setLocateReq: db.prepare('UPDATE devices SET locate_req = ? WHERE id = ?'),
+
+  insertMedia: db.prepare('INSERT INTO media_requests (device_id, kind, max_seconds, requested_by, created_at) VALUES (?, ?, ?, ?, ?)'),
+  mediaById: db.prepare('SELECT * FROM media_requests WHERE id = ?'),
+  mediaOfDevice: db.prepare('SELECT * FROM media_requests WHERE device_id = ? ORDER BY id DESC LIMIT 30'),
+  pendingMedia: db.prepare("SELECT id, kind, max_seconds, created_at FROM media_requests WHERE device_id = ? AND status IN ('pending', 'recording') AND COALESCE(decided_at, created_at) > ? ORDER BY id"),
+  // 새 요청이 오면 아이가 아직 응답하지 않은 요청만 접는다 (녹화 중인 것은 건드리지 않음)
+  expirePendingMediaOf: db.prepare("UPDATE media_requests SET status = 'expired' WHERE device_id = ? AND status = 'pending'"),
+  recordingMediaOf: db.prepare("SELECT id FROM media_requests WHERE device_id = ? AND status = 'recording' AND COALESCE(decided_at, created_at) > ? LIMIT 1"),
+  approveMedia: db.prepare("UPDATE media_requests SET status = 'recording', decided_at = ? WHERE id = ? AND status = 'pending'"),
+  // 거절은 승인 뒤(녹화하다가 '보내지 않기')에도 할 수 있다
+  denyMedia: db.prepare("UPDATE media_requests SET status = 'denied', decided_at = ?, note = ? WHERE id = ? AND status IN ('pending', 'recording')"),
+  uploadMedia: db.prepare("UPDATE media_requests SET status = 'uploaded', file = ?, mime = ?, bytes = ?, seconds = ?, uploaded_at = ? WHERE id = ? AND status IN ('pending', 'recording')"),
+  deleteMedia: db.prepare('DELETE FROM media_requests WHERE id = ?'),
+  expireMedia: db.prepare("UPDATE media_requests SET status = 'expired' WHERE status IN ('pending', 'recording') AND COALESCE(decided_at, created_at) < ?"),
+  oldMedia: db.prepare('SELECT file FROM media_requests WHERE created_at < ? AND file IS NOT NULL'),
+  purgeMedia: db.prepare('DELETE FROM media_requests WHERE created_at < ?'),
+
   requestsOfParent: db.prepare(`SELECT r.*, d.name AS device_name, d.platform FROM requests r JOIN devices d ON d.id = r.device_id
-    WHERE d.parent_id = ? ORDER BY CASE r.status WHEN 'pending' THEN 0 ELSE 1 END, r.id DESC LIMIT 50`),
+    WHERE d.parent_id = ? OR d.id IN (SELECT device_id FROM device_shares WHERE parent_id = ?) ORDER BY CASE r.status WHEN 'pending' THEN 0 ELSE 1 END, r.id DESC LIMIT 50`),
 };
 
 // ---------- HTTP 도우미 ----------
@@ -134,6 +176,86 @@ function cookies(req) {
 
 const clientIp = (req) => String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
 
+// ---------- 음성·영상 파일 ----------
+const MEDIA_FILE_RE = /^m[A-Za-z0-9_-]+\.(m4a|mp4)$/;
+function rmMedia(file) {
+  if (file && MEDIA_FILE_RE.test(file)) fs.rm(path.join(MEDIA, file), { force: true }, () => {});
+}
+// DB 에 없는(기기 삭제 등으로 남은) 오래된 파일도 지운다
+function sweepOrphanMedia(before) {
+  fs.readdir(MEDIA, (err, files) => {
+    if (err) return;
+    for (const f of files) {
+      const full = path.join(MEDIA, f);
+      fs.stat(full, (e, st) => { if (!e && st.isFile() && st.mtimeMs < before) fs.rm(full, { force: true }, () => {}); });
+    }
+  });
+}
+// 요청 본문을 그대로 파일로 저장한다 (크기 제한 초과 시 지우고 413)
+function saveUpload(req, fullPath, limit) {
+  return new Promise((resolve, reject) => {
+    let size = 0, settled = false;
+    const ws = fs.createWriteStream(fullPath);
+    const abort = (err) => {
+      if (settled) return;
+      settled = true;
+      ws.destroy();
+      fs.rm(fullPath, { force: true }, () => {});
+      reject(err instanceof HttpError ? err : new HttpError(400, '업로드가 중단되었습니다'));
+    };
+    req.on('data', (c) => {
+      if (settled) { if ((size += c.length) > limit * 2) req.destroy(); return; }   // 거절 후 남은 본문은 버림
+      size += c.length;
+      if (size > limit) abort(new HttpError(413, '파일이 너무 큽니다'));
+      else if (!ws.write(c)) { req.pause(); ws.once('drain', () => req.resume()); }
+    });
+    req.on('end', () => {
+      if (settled) return;
+      if (size === 0) return abort(new HttpError(400, '빈 파일입니다'));
+      ws.end(() => { if (!settled) { settled = true; resolve(size); } });
+    });
+    req.on('error', abort);
+    req.on('close', () => { if (!req.complete) abort(); });
+    ws.on('error', abort);
+  });
+}
+const publicMedia = (m) => ({
+  id: m.id, kind: m.kind, status: m.status, maxSeconds: m.max_seconds, seconds: m.seconds, bytes: m.bytes,
+  createdAt: m.created_at, decidedAt: m.decided_at, uploadedAt: m.uploaded_at, note: m.note,
+  url: m.status === 'uploaded' ? `/api/media/${m.id}/file` : null,
+});
+// 부모가 볼 수 있는 미디어 (기기 소유·공유 확인)
+function viewableMedia(req, id) {
+  const p = needParent(req);
+  const m = q.mediaById.get(Number(id));
+  if (!m || !q.deviceOf.get(m.device_id, p.id, p.id)) fail(404, '찾을 수 없습니다');
+  return { p, m };
+}
+function serveMediaFile(req, res, m) {
+  const full = path.join(MEDIA, String(m.file));
+  if (!m.file || !MEDIA_FILE_RE.test(m.file) || !fs.existsSync(full)) fail(404, '파일이 없습니다');
+  const size = fs.statSync(full).size;
+  const base = {
+    'Content-Type': m.mime || 'application/octet-stream', 'Accept-Ranges': 'bytes',
+    'Cache-Control': 'private, max-age=86400', 'X-Content-Type-Options': 'nosniff',
+    'Content-Disposition': `inline; filename="kidslock-${m.kind}-${m.id}.${m.kind === 'video' ? 'mp4' : 'm4a'}"`,
+  };
+  const range = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '');
+  if (range && (range[1] || range[2])) {
+    let start, end;
+    if (!range[1]) { start = Math.max(0, size - parseInt(range[2], 10)); end = size - 1; }   // bytes=-N: 마지막 N바이트
+    else { start = parseInt(range[1], 10); end = range[2] ? Math.min(parseInt(range[2], 10), size - 1) : size - 1; }
+    if (start > end || start >= size) {
+      res.writeHead(416, { 'Content-Range': `bytes */${size}` }); return res.end();
+    }
+    res.writeHead(206, { ...base, 'Content-Range': `bytes ${start}-${end}/${size}`, 'Content-Length': end - start + 1 });
+    fs.createReadStream(full, { start, end }).pipe(res);
+  } else {
+    res.writeHead(200, { ...base, 'Content-Length': size });
+    fs.createReadStream(full).pipe(res);
+  }
+}
+
 // 간단한 시도 횟수 제한 (로그인·연결 코드 무차별 대입 방지)
 const attempts = new Map();
 function limit(key, max, windowMs) {
@@ -146,8 +268,14 @@ setInterval(() => {
   const t = now();
   for (const [k, v] of attempts) if (v.reset < t) attempts.delete(k);
   q.purgeSessions.run(t);
+  q.purgeInvites.run(t);
   q.expireRequests.run(t - REQUEST_TTL);
   q.purgeGrants.run(t - 24 * 3600 * 1000, t - 3 * 24 * 3600 * 1000);
+  q.purgeLocations.run(t - LOCATION_KEEP);
+  q.expireMedia.run(t - MEDIA_PENDING_TTL);
+  for (const row of q.oldMedia.all(t - MEDIA_KEEP)) rmMedia(row.file);
+  q.purgeMedia.run(t - MEDIA_KEEP);
+  sweepOrphanMedia(t - MEDIA_KEEP);
 }, 10 * 60 * 1000).unref();
 
 // ---------- 인증 ----------
@@ -197,7 +325,12 @@ const publicRequest = (r) => ({
   ...(r.device_name ? { deviceId: r.device_id, deviceName: r.device_name, platform: r.platform } : {}),
 });
 
-function deviceSummary(d, parent, detail = false) {
+const parentLabel = (p) => p.name || (p.email.startsWith('sso:') ? '' : p.email) || '부모';
+const ownerOf = (d) => q.parentById.get(d.parent_id);
+
+// viewer: 보고 있는 부모. 날짜·추가 시간은 기기를 만든 부모의 시간대로 센다 (기기와 같게)
+function deviceSummary(d, viewer, detail = false) {
+  const parent = d.parent_id === viewer.id ? viewer : ownerOf(d);
   const date = dateIn(parent.tz);
   const usage = q.usageDay.all(d.id, date);
   const out = {
@@ -207,12 +340,16 @@ function deviceSummary(d, parent, detail = false) {
     lastSeen: d.last_seen, status: safeJson(d.status, {}),
     policy: safeJson(d.policy, defaultPolicy(d.platform)),
     grants: grantsOf(d, parent),
+    mine: d.parent_id === viewer.id, ownerName: parentLabel(parent), sharedCount: q.shareCount.get(d.id).n,
+    location: q.lastLocation.get(d.id) || null, locateRequestedAt: d.locate_req || 0,
     today: { date, totalSeconds: usage.reduce((s, u) => s + u.seconds, 0), apps: usage.slice(0, detail ? 100 : 5) },
   };
   if (detail) {
     out.apps = q.appsOf.all(d.id);
     const since = dateIn(parent.tz, now() - 13 * 24 * 3600 * 1000);
     out.history = q.usageDays.all(d.id, since);
+    out.members = [{ id: parent.id, name: parentLabel(parent), owner: true },
+      ...q.sharesOf.all(d.id).map((s) => ({ id: s.id, name: parentLabel(s), owner: false, since: s.created_at }))];
   }
   return out;
 }
@@ -267,6 +404,7 @@ const route = (method, pattern, handler) => routes.push({ method, re: new RegExp
 route('GET', '/api/config', () => ({
   allowSignup: ALLOW_SIGNUP && LOCAL_LOGIN, localLogin: LOCAL_LOGIN, sso: SSO_ON,
   ssoAccountUrl: SSO_ON ? sso.ssoAccountUrl : null, sms: smsProvider(), publicUrl: PUBLIC_URL,
+  mapsKey: GOOGLE_MAPS_API_KEY || null,   // 브라우저용 키 (Google Cloud 에서 이 사이트 주소로 제한해 둘 것)
 }));
 
 // --- 부모 계정 ---
@@ -343,7 +481,7 @@ function newPairCode() {
 
 route('GET', '/api/devices', (req) => {
   const p = needParent(req);
-  return q.devicesOf.all(p.id).map((d) => deviceSummary(d, p));
+  return q.devicesVisible.all(p.id, p.id).map((d) => deviceSummary(d, p));
 });
 
 route('POST', '/api/devices', async (req) => {
@@ -358,7 +496,7 @@ route('POST', '/api/devices', async (req) => {
 
 function ownDevice(req, id) {
   const p = needParent(req);
-  const d = q.deviceOf.get(Number(id), p.id);
+  const d = q.deviceOf.get(Number(id), p.id, p.id);
   if (!d) fail(404, '기기를 찾을 수 없습니다');
   return { p, d };
 }
@@ -377,7 +515,8 @@ route('PUT', '/api/devices/(\\d+)', async (req, res, [id]) => {
 });
 
 route('DELETE', '/api/devices/(\\d+)', (req, res, [id]) => {
-  const { d } = ownDevice(req, id);
+  const { p, d } = ownDevice(req, id);
+  if (d.parent_id !== p.id) fail(403, '기기를 만든 부모만 삭제할 수 있어요. 공유를 그만두려면 \'공유 그만두기\'를 누르세요');
   q.deleteDevice.run(d.id);
   return { ok: true };
 });
@@ -411,12 +550,17 @@ route('POST', '/api/devices/(\\d+)/actions', async (req, res, [id]) => {
       q.clearAppGrants.run(d.id);
       break;
     case 'addTime':
-      q.insertGrant.run(d.id, 'extra', dateIn(p.tz, t), mins, null, null, t);
+      q.insertGrant.run(d.id, 'extra', dateIn(ownerOf(d).tz, t), mins, null, null, t);
       q.bump.run(d.id);
       break;
     case 'resetExtra':
-      q.clearExtraToday.run(d.id, dateIn(p.tz, t));
+      q.clearExtraToday.run(d.id, dateIn(ownerOf(d).tz, t));
       q.bump.run(d.id);
+      break;
+    case 'locate':   // 지금 위치 확인: 규칙 버전은 올리지 않는다 (기기의 관리 모드를 끝내지 않게)
+      if (d.platform !== 'android') fail(400, '위치는 Android 기기에서만 볼 수 있어요');
+      limit(`locate:${d.id}`, 30, 3600 * 1000);
+      q.setLocateReq.run(t, d.id);
       break;
     case 'allowApp': {
       const app = String(b.app || '').trim();
@@ -434,23 +578,115 @@ route('POST', '/api/devices/(\\d+)/actions', async (req, res, [id]) => {
 route('GET', '/api/devices/(\\d+)/usage', (req, res, [id]) => {
   const { p, d } = ownDevice(req, id);
   const url = new URL(req.url, 'http://x');
-  const date = /^\d{4}-\d{2}-\d{2}$/.test(url.searchParams.get('date') || '') ? url.searchParams.get('date') : dateIn(p.tz);
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(url.searchParams.get('date') || '') ? url.searchParams.get('date') : dateIn(ownerOf(d).tz);
   return { date, apps: q.usageDay.all(d.id, date) };
+});
+
+// 위치 기록: 부모 시간대 기준 하루치 (date=YYYY-MM-DD, 없으면 오늘)
+route('GET', '/api/devices/(\\d+)/locations', (req, res, [id]) => {
+  const { d } = ownDevice(req, id);
+  const tz = ownerOf(d).tz;
+  const url = new URL(req.url, 'http://x');
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(url.searchParams.get('date') || '') ? url.searchParams.get('date') : dateIn(tz);
+  // 시간대 차이를 감안해 넉넉히 읽은 뒤 날짜로 거른다
+  const base = Date.parse(`${date}T00:00:00Z`);
+  const points = q.locationsBetween.all(d.id, base - 86400000, base + 2 * 86400000).filter((p) => dateIn(tz, p.at) === date);
+  return { date, points, last: q.lastLocation.get(d.id) || null, locateRequestedAt: d.locate_req || 0 };
+});
+
+// --- 음성·영상 요청 (부모) ---
+// 부모가 요청하면 아이 폰에 팝업이 뜨고, 아이가 승인해야 녹음·녹화해서 올라온다
+route('POST', '/api/devices/(\\d+)/media', async (req, res, [id]) => {
+  const { p, d } = ownDevice(req, id);
+  if (d.platform !== 'android') fail(400, '음성·영상은 Android 기기에서만 받을 수 있어요');
+  if (!d.token_hash) fail(400, '먼저 기기를 연결해 주세요');
+  limit(`media:${d.id}`, 30, 3600 * 1000);
+  const b = await readJson(req);
+  const kind = b.kind === 'video' ? 'video' : 'audio';
+  const max = clampInt(b.maxSeconds ?? (kind === 'video' ? 15 : 30), 5, MEDIA_MAX_SECONDS[kind]);
+  if (q.recordingMediaOf.get(d.id, now() - MEDIA_PENDING_TTL)) fail(409, '아이가 지금 녹음·녹화하고 있어요. 끝나면 다시 요청해 주세요');
+  q.expirePendingMediaOf.run(d.id);   // 이전에 응답 없던 요청은 접고 새 요청만 살림
+  const r = q.insertMedia.run(d.id, kind, max, p.id, now());
+  return publicMedia(q.mediaById.get(Number(r.lastInsertRowid)));
+});
+
+route('GET', '/api/devices/(\\d+)/media', (req, res, [id]) => {
+  const { d } = ownDevice(req, id);
+  q.expireMedia.run(now() - MEDIA_PENDING_TTL);
+  return q.mediaOfDevice.all(d.id).map(publicMedia);
+});
+
+route('DELETE', '/api/media/(\\d+)', (req, res, [id]) => {
+  const { m } = viewableMedia(req, id);
+  rmMedia(m.file);
+  q.deleteMedia.run(m.id);
+  return { ok: true };
 });
 
 // --- 조르기 (부모) ---
 route('GET', '/api/requests', (req) => {
   const p = needParent(req);
   q.expireRequests.run(now() - REQUEST_TTL);
-  return q.requestsOfParent.all(p.id).map(publicRequest);
+  return q.requestsOfParent.all(p.id, p.id).map(publicRequest);
 });
 
 route('POST', '/api/requests/(\\d+)/decide', async (req, res, [id]) => {
   const p = needParent(req);
   const r = q.requestById.get(Number(id));
-  if (!r || !q.deviceOf.get(r.device_id, p.id)) fail(404, '요청을 찾을 수 없습니다');
+  if (!r || !q.deviceOf.get(r.device_id, p.id, p.id)) fail(404, '요청을 찾을 수 없습니다');
   const b = await readJson(req);
   return decide(r, !!b.approve, b.minutes, b.note);
+});
+
+// --- 기기 공유 ---
+// 기기를 만든 부모가 초대 링크를 만든다 (3일간 유효, 한 번 쓰면 사라짐)
+route('POST', '/api/devices/(\\d+)/share', (req, res, [id]) => {
+  const { p, d } = ownDevice(req, id);
+  if (d.parent_id !== p.id) fail(403, '기기를 만든 부모만 공유할 수 있어요');
+  limit(`share:${p.id}`, 30, 3600 * 1000);
+  if (q.shareCount.get(d.id).n >= 10) fail(400, '한 기기는 10명까지 공유할 수 있어요');
+  const token = newToken(18);
+  const expiresAt = now() + SHARE_MS;
+  q.insertInvite.run(hashToken(token), d.id, p.id, expiresAt);
+  return { link: `${PUBLIC_URL}/#/share/${token}`, expiresAt };
+});
+
+// 공유 해제: 만든 부모는 누구든, 공유받은 부모는 자기 자신만
+route('DELETE', '/api/devices/(\\d+)/share/(\\d+)', (req, res, [id, pid]) => {
+  const { p, d } = ownDevice(req, id);
+  const target = Number(pid);
+  if (d.parent_id !== p.id && target !== p.id) fail(403, '기기를 만든 부모만 다른 사람의 공유를 해제할 수 있어요');
+  if (target === d.parent_id) fail(400, '기기를 만든 부모는 공유 목록에서 뺄 수 없어요');
+  q.deleteShare.run(d.id, target);
+  return { ok: true };
+});
+
+function inviteOf(token) {
+  const inv = q.inviteByHash.get(hashToken(String(token)), now());
+  if (!inv) fail(404, '초대 링크가 만료되었거나 이미 사용되었어요. 기기를 공유한 부모에게 새 링크를 받아 주세요');
+  const d = q.deviceById.get(inv.device_id);
+  if (!d) fail(404, '기기를 찾을 수 없습니다');
+  return { inv, d };
+}
+
+route('GET', '/api/share/([A-Za-z0-9_-]{10,})', (req, res, [token]) => {
+  const p = needParent(req);
+  const { d } = inviteOf(token);
+  return {
+    deviceName: d.name, platform: d.platform, ownerName: parentLabel(ownerOf(d)),
+    already: !!q.deviceOf.get(d.id, p.id, p.id), deviceId: d.id,
+  };
+});
+
+route('POST', '/api/share/([A-Za-z0-9_-]{10,})', (req, res, [token]) => {
+  const p = needParent(req);
+  limit(`share-accept:${p.id}`, 30, 3600 * 1000);
+  const { inv, d } = inviteOf(token);
+  if (d.parent_id !== p.id) {
+    q.insertShare.run(d.id, p.id, now());
+    q.deleteInvite.run(inv.token_hash);   // 한 번만 쓸 수 있게
+  }
+  return { ok: true, deviceId: d.id };
 });
 
 // --- SMS 링크 (로그인 없이 토큰으로) ---
@@ -501,6 +737,8 @@ route('GET', '/api/device/policy', (req) => {
     requests: q.recentRequestsOfDevice.all(d.id, 5).map(publicRequest),
     // 서버에 기록된 오늘 사용량 (PC 앱이 로컬 기록을 잃어도 이어서 셀 수 있게)
     usageToday: q.usageDay.all(d.id, dateIn(parent.tz)).map((u) => ({ app: u.app, seconds: u.seconds })),
+    locateRequest: d.locate_req || 0,   // 이 값이 바뀌면 기기가 바로 위치를 보낸다
+    mediaRequests: q.pendingMedia.all(d.id, now() - MEDIA_PENDING_TTL),   // 아이에게 보여 줄 음성·영상 요청
   };
 });
 
@@ -534,6 +772,67 @@ route('POST', '/api/device/report', async (req) => {
   return { ok: true, version: q.deviceById.get(d.id).version };
 });
 
+// 위치 보고: { points: [{ lat, lng, accuracy, at }] } (못 보낸 것을 모아 한꺼번에 보낼 수 있음)
+route('POST', '/api/device/location', async (req) => {
+  const d = needDevice(req);
+  const b = await readJson(req, 256 * 1024);
+  const t = now();
+  const points = Array.isArray(b.points) ? b.points.slice(0, 500) : [];
+  let saved = 0;
+  db.exec('BEGIN');
+  try {
+    for (const p of points) {
+      const lat = Number(p?.lat), lng = Number(p?.lng), at = Math.round(Number(p?.at));
+      if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) continue;
+      if (!Number.isFinite(at) || at < t - LOCATION_KEEP || at > t + 5 * 60000) continue;
+      const acc = Number.isFinite(Number(p.accuracy)) ? Math.min(100000, Math.max(0, Math.round(Number(p.accuracy)))) : null;
+      saved += q.insertLocation.run(d.id, Math.min(at, t), Math.round(lat * 1e6) / 1e6, Math.round(lng * 1e6) / 1e6, acc, t).changes;
+    }
+    q.touchDevice.run(t, d.id);
+    db.exec('COMMIT');
+  } catch (e) {
+    db.exec('ROLLBACK');
+    throw e;
+  }
+  return { ok: true, saved };
+});
+
+// 음성·영상 요청: 아이가 승인/거절
+route('POST', '/api/device/media/(\\d+)/decide', async (req, res, [id]) => {
+  const d = needDevice(req);
+  const m = q.mediaById.get(Number(id));
+  if (!m || m.device_id !== d.id) fail(404, '요청을 찾을 수 없습니다');
+  const b = await readJson(req);
+  const t = now();
+  if (b.approve) {
+    // 이미 승인한 요청을 다시 승인(화면이 다시 열린 경우)하는 것은 그대로 둔다
+    if (!q.approveMedia.run(t, m.id).changes && m.status !== 'recording') fail(409, '이미 처리되었거나 만료된 요청입니다');
+  } else if (!q.denyMedia.run(t, String(b.note || '').slice(0, 200), m.id).changes) {
+    fail(409, '이미 처리되었거나 만료된 요청입니다');
+  }
+  return { ok: true };
+});
+
+// 녹음·녹화 파일 업로드 (본문은 그대로 오디오/비디오, 길이는 ?seconds=)
+route('POST', '/api/device/media/(\\d+)/upload', async (req, res, [id]) => {
+  const d = needDevice(req);
+  const m = q.mediaById.get(Number(id));
+  if (!m || m.device_id !== d.id) fail(404, '요청을 찾을 수 없습니다');
+  if (!['pending', 'recording'].includes(m.status)) fail(409, '이미 처리되었거나 만료된 요청입니다');
+  if ((m.decided_at || m.created_at) < now() - MEDIA_PENDING_TTL) { q.expireMedia.run(now() - MEDIA_PENDING_TTL); fail(409, '시간이 지나 만료된 요청입니다'); }
+  const ct = String(req.headers['content-type'] || '').toLowerCase();
+  if (!ct.startsWith(m.kind + '/')) fail(400, `${m.kind} 파일이 아닙니다`);
+  const ext = m.kind === 'video' ? 'mp4' : 'm4a';
+  const mime = m.kind === 'video' ? 'video/mp4' : 'audio/mp4';
+  const file = `m${m.id}_${newToken(8)}.${ext}`;
+  const bytes = await saveUpload(req, path.join(MEDIA, file), MEDIA_LIMIT[m.kind]);
+  const url = new URL(req.url, 'http://x');
+  const seconds = clampInt(url.searchParams.get('seconds') || 0, 0, MEDIA_MAX_SECONDS[m.kind]);
+  const changed = q.uploadMedia.run(file, mime, bytes, seconds, now(), m.id).changes;
+  if (!changed) { rmMedia(file); fail(409, '이미 처리되었거나 만료된 요청입니다'); }
+  return { ok: true };
+});
+
 // 조르기
 route('POST', '/api/device/requests', async (req) => {
   const d = needDevice(req);
@@ -550,7 +849,13 @@ route('POST', '/api/device/requests', async (req) => {
   const parent = q.parentById.get(d.parent_id);
   const text = requestText(row, d.name);
   let sms = 'none';
-  if (smsEnabled()) sms = await sendSms(parent.phone, text);
+  if (smsEnabled()) {
+    // 기기를 만든 부모와 공유받은 부모 모두에게 (번호가 있는 사람만). 한 명이라도 보내지면 성공
+    const phones = [...new Set([parent.phone, ...q.sharesOf.all(d.id).map((s) => q.parentById.get(s.id)?.phone)]
+      .map((x) => normalizePhone(x || '')).filter(Boolean))];
+    const results = await Promise.all(phones.map((ph) => sendSms(ph, text)));
+    sms = results.find((x) => x === 'sent') || results[0] || 'none';
+  }
   // 서버가 못 보냈으면 Android 기기가 직접 보낸다 (기기가 결과를 다시 알려 줌)
   q.setRequestSms.run(sms, row.id);
   return { ...publicRequest(q.requestById.get(row.id)), smsText: text, parentPhone: parent.phone, link: `${PUBLIC_URL}/r/${token}` };
@@ -635,6 +940,14 @@ async function ssoWebhook(req, res) {
 }
 
 // ---------- 정적 파일 ----------
+// 구글 지도 임베드(iframe)는 항상, Maps JavaScript API 는 키가 있을 때만 허용한다.
+// (키를 HTTP 리퍼러로 제한하므로 그때는 Referrer-Policy 를 strict-origin 으로: 주소의 출처만 보냄)
+const G = 'https://*.googleapis.com https://*.gstatic.com https://*.google.com https://*.googleusercontent.com';
+const CSP = GOOGLE_MAPS_API_KEY
+  ? `default-src 'self'; img-src 'self' data: ${G}; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; `
+    + `script-src 'self' 'unsafe-eval' blob: ${G}; connect-src 'self' data: blob: ${G}; frame-src https://*.google.com; worker-src blob:`
+  : "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-src https://www.google.com https://maps.google.com";
+
 function serveStatic(req, res, pathname) {
   let file;
   if (pathname === '/' || pathname === '/index.html') file = 'index.html';
@@ -649,7 +962,7 @@ function serveStatic(req, res, pathname) {
     'Content-Type': MIME[ext] || 'application/octet-stream',
     'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=300',
     'X-Content-Type-Options': 'nosniff',
-    ...(ext === '.html' ? { 'Content-Security-Policy': "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'", 'Referrer-Policy': 'no-referrer' } : {}),
+    ...(ext === '.html' ? { 'Content-Security-Policy': CSP, 'Referrer-Policy': GOOGLE_MAPS_API_KEY ? 'strict-origin' : 'no-referrer' } : {}),
   });
   fs.createReadStream(full).pipe(res);
   return true;
@@ -665,6 +978,10 @@ export const server = http.createServer(async (req, res) => {
         const origin = req.headers.origin;
         const host = req.headers['x-forwarded-host'] || req.headers.host;
         if (origin !== PUBLIC_URL && new URL(origin).host !== host) fail(403, '허용되지 않은 출처입니다');
+      }
+      if (req.method === 'GET') {
+        const mm = /^\/api\/media\/(\d+)\/file$/.exec(url.pathname);
+        if (mm) { const { m } = viewableMedia(req, mm[1]); return serveMediaFile(req, res, m); }
       }
       for (const r of routes) {
         if (r.method !== req.method) continue;

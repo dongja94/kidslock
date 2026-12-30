@@ -64,3 +64,8 @@ label.field input, label.field select { width: 100%; }
 .back { margin-bottom: 8px; }
 hr { border: 0; border-top: 1px solid var(--line); margin: 14px 0; }
 .big { font-size: 26px; font-weight: 800; }
+.map { height: 320px; border-radius: 10px; overflow: hidden; background: var(--line, #e5e7eb); }
+.map iframe { width: 100%; height: 100%; border: 0; display: block; }
+.apps li.sel { background: var(--pri-weak, #eef1ff); }
+.btn.small, button.small { padding: 5px 10px; font-size: 13px; }
+#medialist video { background: #000; }

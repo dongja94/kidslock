@@ -21,8 +21,8 @@ android {
         applicationId = "com.kidslock.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.1.1"
+        versionCode = 4
+        versionName = "1.2.0"
         // 기본 서버 주소 (앱 첫 화면에서 바꿀 수 있음)
         buildConfigField("String", "DEFAULT_SERVER", "\"https://kidslock.begentgroup.com\"")
     }
@@ -69,6 +69,13 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.9.1")
     implementation("androidx.lifecycle:lifecycle-service:2.9.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
+    // 음성·영상 요청 녹화 (아이가 승인한 뒤 앱 안에서 직접 녹화)
+    val camerax = "1.4.2"
+    implementation("androidx.camera:camera-core:$camerax")
+    implementation("androidx.camera:camera-camera2:$camerax")
+    implementation("androidx.camera:camera-lifecycle:$camerax")
+    implementation("androidx.camera:camera-video:$camerax")
+    implementation("androidx.camera:camera-view:$camerax")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
 }

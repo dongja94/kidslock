@@ -11,8 +11,20 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.SEND_SMS" />
+    <!-- 위치: 부모 웹에서 아이 위치 확인 (10분마다 + '지금 위치 확인') -->
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+    <!-- 음성·영상 요청: 아이가 팝업에서 승인하면 앱 안에서 직접 녹음·녹화 -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.CAMERA" />
 
     <uses-feature android:name="android.hardware.telephony" android:required="false" />
+    <uses-feature android:name="android.hardware.location" android:required="false" />
+    <uses-feature android:name="android.hardware.location.gps" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.any" android:required="false" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
 
     <!-- 설치된 앱 목록(허용 앱 선택·잠금 화면 아이콘) -->
     <queries>
@@ -60,10 +72,20 @@
             android:taskAffinity="com.kidslock.app.lock"
             android:theme="@style/Theme.KidsLock.Lock" />
 
+        <!-- 음성·영상 요청 팝업: 아이가 승인/거절하고, 승인하면 여기서 녹음·녹화한다 -->
+        <activity
+            android:name=".MediaRequestActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:taskAffinity="com.kidslock.app.media"
+            android:theme="@style/Theme.KidsLock.Lock" />
+
         <service
             android:name=".GuardService"
             android:exported="false"
-            android:foregroundServiceType="specialUse">
+            android:foregroundServiceType="specialUse|location">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="parental_control_usage_limits" />

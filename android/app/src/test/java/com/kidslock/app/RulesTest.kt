@@ -12,7 +12,7 @@ class RulesTest {
     }
 
     private fun state(policy: Policy, grants: Grants = Grants(date = "2026-12-30")) =
-        PolicyState(1, "폰", policy, grants, "", "", "", "", false, emptyList(), 0)
+        PolicyState(1, "폰", policy, grants, "", "", "", "", false, emptyList(), emptyList(), 0)
 
     private val now = 1_000_000L
 

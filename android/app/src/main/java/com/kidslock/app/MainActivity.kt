@@ -158,6 +158,15 @@ class MainActivity : ComponentActivity() {
         var pinFor by remember { mutableStateOf<(() -> Unit)?>(null) }
         val smsPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { tick++ }
         val notifPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { tick++ }
+        val bgLocPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { tick++; GuardService.start(this@MainActivity) }
+        val locPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+            tick++
+            GuardService.start(this@MainActivity)   // 서비스에 위치 종류를 더함
+            // Android 11 이상은 '항상 허용'을 따로 물어야 한다 (설정 화면으로 이동)
+            if (Build.VERSION.SDK_INT >= 30 && Locator.hasForeground(this@MainActivity) && !Locator.hasBackground(this@MainActivity)) {
+                bgLocPerm.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+            }
+        }
         val now = System.currentTimeMillis()
         val adminOn = prefs.adminUntil > now
 
@@ -243,6 +252,18 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 PermRow("문자 보내기 (조르기 문자)", Device.hasSms(this@MainActivity)) { smsPerm.launch(Manifest.permission.SEND_SMS) }
+                PermRow("위치 (항상 허용, 부모님이 위치 확인)", Locator.hasBackground(this@MainActivity)) {
+                    if (!Locator.hasForeground(this@MainActivity)) {
+                        val perms = mutableListOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+                        if (Build.VERSION.SDK_INT == 29) perms += Manifest.permission.ACCESS_BACKGROUND_LOCATION   // Android 10 은 한 번에
+                        locPerm.launch(perms.toTypedArray())
+                    } else bgLocPerm.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+                }
+                if (Locator.hasForeground(this@MainActivity)) {
+                    PermRow("위치 서비스 켜짐", Locator.enabled(this@MainActivity)) {
+                        guarded { startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)) }
+                    }
+                }
                 if (Build.VERSION.SDK_INT >= 33) {
                     PermRow("알림 (허락 결과 알림)", checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
                         notifPerm.launch(Manifest.permission.POST_NOTIFICATIONS)

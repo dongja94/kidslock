@@ -93,6 +93,62 @@ if (!db.prepare('PRAGMA table_info(parents)').all().some((c) => c.name === 'sso_
 }
 db.exec('CREATE UNIQUE INDEX IF NOT EXISTS parents_sso_sub ON parents(sso_sub) WHERE sso_sub IS NOT NULL');
 
+// 기기 공유: 기기를 만든 부모(devices.parent_id)가 초대 링크로 다른 부모를 초대한다
+db.exec(`
+CREATE TABLE IF NOT EXISTS device_shares (
+  device_id INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+  parent_id INTEGER NOT NULL REFERENCES parents(id) ON DELETE CASCADE,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (device_id, parent_id)
+);
+CREATE INDEX IF NOT EXISTS device_shares_parent ON device_shares(parent_id);
+CREATE TABLE IF NOT EXISTS share_invites (
+  token_hash TEXT PRIMARY KEY,            -- 초대 링크 토큰의 sha256
+  device_id INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+  created_by INTEGER NOT NULL REFERENCES parents(id) ON DELETE CASCADE,
+  expires_at INTEGER NOT NULL
+);
+`);
+
+// 위치: 아이 Android 기기가 10분마다(또는 부모가 '지금 위치 확인'을 누르면) 보낸다. 30일 지나면 지움
+db.exec(`
+CREATE TABLE IF NOT EXISTS locations (
+  id INTEGER PRIMARY KEY,
+  device_id INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+  at INTEGER NOT NULL,                    -- 기기가 위치를 잰 시각
+  lat REAL NOT NULL,
+  lng REAL NOT NULL,
+  accuracy REAL,                          -- 오차 반경(m)
+  created_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS locations_device_at ON locations(device_id, at);
+`);
+// 음성·영상 요청: 부모가 요청 → 아이 폰에 팝업 → 아이가 승인하면 녹음·녹화해서 올린다. 파일은 DATA/media/, 7일 보관
+db.exec(`
+CREATE TABLE IF NOT EXISTS media_requests (
+  id INTEGER PRIMARY KEY,
+  device_id INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL,                       -- audio | video
+  max_seconds INTEGER NOT NULL DEFAULT 15,  -- 최대 녹음 길이
+  status TEXT NOT NULL DEFAULT 'pending',   -- pending | recording(승인·녹음중) | uploaded | denied | expired
+  requested_by INTEGER REFERENCES parents(id) ON DELETE SET NULL,
+  file TEXT,                                -- 올라온 파일 이름 (DATA/media/<file>)
+  mime TEXT NOT NULL DEFAULT '',
+  bytes INTEGER NOT NULL DEFAULT 0,
+  seconds INTEGER NOT NULL DEFAULT 0,        -- 실제 녹음 길이(초)
+  created_at INTEGER NOT NULL,
+  decided_at INTEGER,
+  uploaded_at INTEGER,
+  note TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS media_device ON media_requests(device_id, created_at);
+`);
+
+// devices.locate_req: 부모가 '지금 위치 확인'을 누른 시각 (기기가 규칙을 받을 때 함께 받아 바로 위치를 보냄)
+if (!db.prepare('PRAGMA table_info(devices)').all().some((c) => c.name === 'locate_req')) {
+  db.exec('ALTER TABLE devices ADD COLUMN locate_req INTEGER NOT NULL DEFAULT 0');
+}
+
 export const now = () => Date.now();
 
 // ---------- 비밀값 ----------
