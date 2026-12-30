@@ -27,6 +27,9 @@ class Prefs(ctx: Context) {
     var lastAppsReport: String
         get() = sp.getString("lastAppsReport", "")!!
         set(v) = sp.edit().putString("lastAppsReport", v).apply()
+    var lastPastReport: String
+        get() = sp.getString("lastPastReport", "")!!
+        set(v) = sp.edit().putString("lastPastReport", v).apply()
 
     /** 서버로 아직 못 보낸 위치들 (JSON 배열) */
     var locationQueue: String
@@ -42,7 +45,7 @@ class Prefs(ctx: Context) {
     fun policy(): PolicyState? = policyJson?.let { runCatching { PolicyState.parse(JSONObject(it)) }.getOrNull() }
 
     fun unpair() {
-        sp.edit().remove("token").remove("policy").remove("deviceName").remove("lastAppsReport").remove("locationQueue").remove("lastLocateReq").apply()
+        sp.edit().remove("token").remove("policy").remove("deviceName").remove("lastAppsReport").remove("lastPastReport").remove("locationQueue").remove("lastLocateReq").apply()
     }
 
     companion object {

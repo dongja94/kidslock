@@ -112,10 +112,27 @@ object Device {
      * 동시에 마지막으로 앞에 나온 앱도 돌려준다.
      */
     fun todayUsage(ctx: Context): Pair<Map<String, Long>, String?> {
-        val usm = ctx.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
         val now = System.currentTimeMillis()
-        val start = startOfDay(now)
-        val events = usm.queryEvents(start, now)
+        val (out, cur) = usageBetween(ctx, startOfDay(now), now)
+        if (cur != null && isInteractive(ctx)) out[cur.first] = (out[cur.first] ?: 0) + (now - cur.second).coerceAtLeast(0)
+        return out to cur?.first
+    }
+
+    /**
+     * 지난 날 하루(자정~자정)의 앱별 사용 시간(ms). 휴대폰을 껐다 켜도 Android 가 사용 기록을 보관하므로 다시 계산할 수 있다.
+     * 자정까지 앞에 있던 앱은 자정까지 센다.
+     */
+    fun dayUsage(ctx: Context, dayStart: Long): Map<String, Long> {
+        val end = startOfDay(dayStart + 36 * 3600_000L)   // 다음 날 자정 (서머타임에도 맞게)
+        val (out, cur) = usageBetween(ctx, dayStart, end)
+        if (cur != null) out[cur.first] = (out[cur.first] ?: 0) + (end - cur.second).coerceAtLeast(0)
+        return out
+    }
+
+    /** [start, end) 의 사용 시간과, 끝날 때 아직 앞에 있던 앱(패키지, 시작 시각) */
+    private fun usageBetween(ctx: Context, start: Long, end: Long): Pair<HashMap<String, Long>, Pair<String, Long>?> {
+        val usm = ctx.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
+        val events = usm.queryEvents(start, end)
         val out = HashMap<String, Long>()
         var cur: String? = null
         var curStart = start
@@ -141,9 +158,7 @@ object Device {
             }
             first = false
         }
-        val fg = cur
-        if (isInteractive(ctx)) close(now) else cur = null
-        return out to fg
+        return out to cur?.let { it to curStart }
     }
 
     /** 지금 앞에 있는 앱 (최근 이벤트 기준, 접근성 서비스가 없을 때 사용) */

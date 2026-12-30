@@ -21,8 +21,8 @@ android {
         applicationId = "com.kidslock.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
-        versionName = "1.2.1"
+        versionCode = 6
+        versionName = "1.2.2"
         // 기본 서버 주소 (앱 첫 화면에서 바꿀 수 있음)
         buildConfigField("String", "DEFAULT_SERVER", "\"https://kidslock.begentgroup.com\"")
     }

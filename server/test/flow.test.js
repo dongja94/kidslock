@@ -57,6 +57,23 @@ test('전체 흐름', async () => {
   r = await call('/api/device/report', { token, body: { date: '2026-12-30', usage: [{ app: 'com.google.android.youtube', label: 'YouTube', seconds: 1200 }], apps: [{ app: 'com.kakao.talk', label: '카카오톡' }], status: { currentApp: 'com.google.android.youtube' } } });
   assert.equal(r.status, 200);
 
+  // 지난 날 기록: 자정 직전 몫 채우기, MAX 로 합침, 너무 오래된 날·미래는 무시
+  r = await call('/api/device/report', { token, body: { date: '2026-12-30', usage: [], past: [
+    { date: '2026-12-29', usage: [{ app: 'com.kakao.talk', label: '카카오톡', seconds: 600 }] },
+    { date: '2026-12-01', usage: [{ app: 'com.kakao.talk', seconds: 600 }] },
+    { date: '2026-12-31', usage: [{ app: 'com.kakao.talk', seconds: 600 }] },
+  ] } });
+  assert.equal(r.status, 200);
+  r = await call('/api/device/report', { token, body: { date: '2026-12-30', usage: [], past: [{ date: '2026-12-29', usage: [{ app: 'com.kakao.talk', seconds: 300 }] }] } });
+  r = await call(`/api/devices/${devId}/usage?date=2026-12-29`);
+  assert.deepEqual(r.data.apps.map((a) => [a.app, a.seconds]), [['com.kakao.talk', 600]]);
+  r = await call(`/api/devices/${devId}/usage?date=2026-12-01`);
+  assert.equal(r.data.apps.length, 0);
+  r = await call(`/api/devices/${devId}/usage?date=2026-12-31`);
+  assert.equal(r.data.apps.length, 0);
+  r = await call(`/api/devices/${devId}/usage?date=2026-12-30`);
+  assert.equal(r.data.apps[0].seconds, 1200);
+
   r = await call('/api/device/requests', { token, body: { kind: 'extra', minutes: 30, message: '숙제 다 했어요' } });
   assert.equal(r.status, 200);
   assert.equal(r.data.sms, 'sent');

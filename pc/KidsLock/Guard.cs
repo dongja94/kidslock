@@ -16,6 +16,7 @@ public class Guard : ApplicationContext
     readonly System.Windows.Forms.Timer timer = new() { Interval = 1000 };
     LockForm? lockForm;
     DateTime lastSync = DateTime.MinValue, lastReport = DateTime.MinValue, lastApps = DateTime.MinValue;
+    string lastPastReport = "";   // 지난 7일 기록을 보낸 날
     bool syncing, reporting;
     readonly Dictionary<long, string> knownStatus = new();
     public event Action? Changed;
@@ -213,7 +214,24 @@ public class Guard : ApplicationContext
                 body["apps"] = apps;
                 lastApps = DateTime.Now;
             }
+            // 지난 7일 기록은 하루 한 번 (자정 직전 몫, 인터넷이 끊겼던 날을 채운다. 서버가 큰 값으로 합친다)
+            var today = Tracker.Day;
+            if (lastPastReport != today)
+            {
+                var past = new JsonArray();
+                var day0 = DateTime.ParseExact(today, "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
+                for (int i = 1; i <= 7; i++)
+                {
+                    var day = day0.AddDays(-i).ToString("yyyy-MM-dd");
+                    var list = new JsonArray();
+                    foreach (var (exe, sec) in Config.LoadUsage(day).Where(kv => kv.Value > 0 && !Tracker.System.Contains(kv.Key)))
+                        list.Add(new JsonObject { ["app"] = exe, ["label"] = Tracker.Label(exe), ["seconds"] = sec });
+                    if (list.Count > 0) past.Add(new JsonObject { ["date"] = day, ["usage"] = list });
+                }
+                body["past"] = past;
+            }
             await Api.Report(body);
+            if (body.ContainsKey("past")) lastPastReport = today;
         }
         catch { }
         finally { reporting = false; }

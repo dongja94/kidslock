@@ -757,11 +757,22 @@ route('POST', '/api/device/report', async (req) => {
   const t = now();
   db.exec('BEGIN');
   try {
-    if (/^\d{4}-\d{2}-\d{2}$/.test(b.date || '') && Array.isArray(b.usage)) {
-      for (const u of b.usage.slice(0, 500)) {
-        const app = String(u.app || '').slice(0, 200);
+    const saveUsage = (date, list) => {
+      for (const u of list.slice(0, 500)) {
+        const app = String(u?.app || '').slice(0, 200);
         if (!app) continue;
-        q.upsertUsage.run(d.id, b.date, app, String(u.label || '').slice(0, 100), clampInt(u.seconds, 0, 86400));
+        q.upsertUsage.run(d.id, date, app, String(u.label || '').slice(0, 100), clampInt(u.seconds, 0, 86400));
+      }
+    };
+    const isDate = (s) => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s);
+    if (isDate(b.date) && Array.isArray(b.usage)) {
+      saveUsage(b.date, b.usage);
+      // 지난 며칠 기록 (자정 직전·오프라인 동안 못 보낸 몫을 채운다). MAX 로 합쳐서 여러 번 보내도 된다
+      if (Array.isArray(b.past)) {
+        const oldest = new Date(Date.parse(b.date) - 8 * 24 * 3600 * 1000).toISOString().slice(0, 10);
+        for (const day of b.past.slice(0, 8)) {
+          if (day && isDate(day.date) && day.date < b.date && day.date >= oldest && Array.isArray(day.usage)) saveUsage(day.date, day.usage);
+        }
       }
     }
     if (Array.isArray(b.apps)) {

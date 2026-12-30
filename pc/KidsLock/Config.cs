@@ -114,9 +114,9 @@ public static class Config
         try
         {
             File.WriteAllText(UsageFile(day), JsonSerializer.Serialize(usage));
-            // 7일 지난 기록 정리
+            // 9일 지난 기록 정리 (지난 7일은 서버에 다시 보낸다)
             foreach (var f in Directory.GetFiles(UserDir, "usage-*.json"))
-                if (File.GetLastWriteTime(f) < DateTime.Now.AddDays(-7)) File.Delete(f);
+                if (File.GetLastWriteTime(f) < DateTime.Now.AddDays(-9)) File.Delete(f);
         }
         catch { }
     }

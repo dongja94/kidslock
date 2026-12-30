@@ -236,6 +236,8 @@ async function renderDevice(id) {
   const knownApps = d.apps || [];
   const labelOf = (a) => knownApps.find((k) => k.app === a)?.label || a;
   const maxH = Math.max(1, ...d.history.map((h) => h.seconds));
+  if (histDev !== id) { histDev = id; histDay = d.today.date; histCache = {}; }
+  if (histDay > d.today.date) histDay = d.today.date;
 
   const partA = `
   <button class="back" id="back">← 대시보드</button>
@@ -264,10 +266,13 @@ async function renderDevice(id) {
   const partB = `
   ${d.paired ? `
   <div class="card">
-    <h2>오늘 사용량</h2>
-    ${d.today.apps.length ? `<ul class="apps">${d.today.apps.map((a) => `<li><span>${esc(a.label || a.app)} <span class="muted small">${esc(a.label ? a.app : '')}</span></span><b>${fmtMin(a.seconds)}</b></li>`).join('')}</ul>` : '<p class="muted">아직 기록이 없어요</p>'}
-    <h3>최근 2주</h3>
-    <div class="hist">${d.history.map((h) => `<div title="${h.date} ${fmtMin(h.seconds)}"><span>${Math.round(h.seconds / 60)}</span><i style="height:${(h.seconds / maxH) * 80}%"></i>${h.date.slice(8)}</div>`).join('') || '<span class="muted">기록 없음</span>'}</div>
+    <div class="row between"><h2 style="margin:0">사용 기록</h2>
+      <div class="row"><button class="small" id="dprev" title="전날">◀</button>
+      <input type="date" id="dpick" value="${histDay}" max="${d.today.date}">
+      <button class="small" id="dnext" title="다음날" ${histDay >= d.today.date ? 'disabled' : ''}>▶</button></div></div>
+    <div id="daylist">${dayList(histDay === d.today.date ? d.today.apps : histCache[histDay], histDay === d.today.date)}</div>
+    <h3>최근 2주 <span class="small muted">(막대를 누르면 그날 기록)</span></h3>
+    <div class="hist">${d.history.map((h) => `<div data-day="${h.date}" class="${h.date === histDay ? 'sel' : ''}" title="${h.date} ${fmtMin(h.seconds)}"><span>${Math.round(h.seconds / 60)}</span><i style="height:${(h.seconds / maxH) * 80}%"></i>${h.date.slice(8)}</div>`).join('') || '<span class="muted">기록 없음</span>'}</div>
   </div>` : ''}
 
   <div class="card" id="rules">
@@ -333,6 +338,27 @@ async function renderDevice(id) {
   else $('#locwrap').innerHTML = '';
   if (d.platform === 'android' && d.paired) renderMediaCard(id);
   else $('#mediawrap').innerHTML = '';
+
+  // 사용 기록: 날짜 고르기 (지난 날은 서버에서 그날 앱별 기록을 받아 온다)
+  if (d.paired) {
+    const pick = (day) => {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(day || '')) return;
+      histDay = day > d.today.date ? d.today.date : day;
+      renderDevice(id).catch((e) => toast(e.message, true));
+    };
+    const shift = (n) => { const t = new Date(histDay + 'T12:00:00Z'); t.setUTCDate(t.getUTCDate() + n); pick(t.toISOString().slice(0, 10)); };
+    $('#dprev').addEventListener('click', () => shift(-1));
+    $('#dnext').addEventListener('click', () => shift(1));
+    $('#dpick').addEventListener('change', (e) => pick(e.target.value));
+    app.querySelectorAll('.hist [data-day]').forEach((b) => b.addEventListener('click', () => pick(b.dataset.day)));
+    if (histDay !== d.today.date) {
+      const day = histDay;
+      api(`/api/devices/${id}/usage?date=${day}`).then((r) => {
+        histCache[day] = r.apps;
+        if (histDev === id && histDay === day && $('#daylist')) $('#daylist').innerHTML = dayList(r.apps, false);
+      }).catch((e) => toast(e.message, true));
+    }
+  }
 
   const markDirty = () => { editing.dirty = true; $('#dirty').textContent = '저장하지 않은 변경이 있어요'; };
   const rerender = () => { markDirty(); renderDevice(id); };
@@ -428,6 +454,16 @@ const mediaStatus = {
   uploaded: '<span class="badge ok">도착</span>', denied: '<span class="badge gray">아이가 거절</span>', expired: '<span class="badge gray">만료</span>',
   cancelled: '<span class="badge gray">취소함</span>',
 };
+// 사용 기록에서 보고 있는 날짜 (자동 새로 고침에도 유지)
+let histDev = null, histDay = null, histCache = {};
+function dayList(apps, isToday) {
+  if (!apps) return '<p class="muted">불러오는 중…</p>';
+  if (!apps.length) return `<p class="muted">${isToday ? '아직 기록이 없어요' : '이날은 기록이 없어요'}</p>`;
+  const total = apps.reduce((s, a) => s + a.seconds, 0);
+  return `<p class="small muted" style="margin:8px 0 0">${isToday ? '오늘' : '이날'} 합계 <b>${fmtMin(total)}</b></p>
+    <ul class="apps">${apps.map((a) => `<li><span>${esc(a.label || a.app)} <span class="muted small">${esc(a.label ? a.app : '')}</span></span><b>${fmtMin(a.seconds)}</b></li>`).join('')}</ul>`;
+}
+
 let mediaTimer = null;
 function renderMediaCard(id) {
   const wrap = $('#mediawrap');

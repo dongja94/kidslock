@@ -230,6 +230,22 @@ class GuardService : LifecycleService() {
                 .put("adminUntil", prefs.adminUntil)
                 .put("appVersion", BuildConfig.VERSION_NAME)
                 .put("model", "${Build.MANUFACTURER} ${Build.MODEL}"))
+        // 지난 7일 기록은 하루 한 번 (자정 직전 몫, 인터넷이 끊겼던 날을 채운다. 서버가 큰 값으로 합친다)
+        val today = Device.today()
+        if (prefs.lastPastReport != today && Device.hasUsageAccess(this)) {
+            body.put("past", JSONArray().apply {
+                var dayStart = Device.startOfDay()
+                repeat(7) {
+                    dayStart = Device.startOfDay(dayStart - 12 * 3600_000L)
+                    val usage = runCatching { Device.dayUsage(this@GuardService, dayStart) }.getOrNull() ?: return@repeat
+                    val list = JSONArray()
+                    usage.filter { it.value >= 1000 && it.key != packageName }.forEach { (pkg, ms) ->
+                        list.put(JSONObject().put("app", pkg).put("label", Device.label(this@GuardService, pkg)).put("seconds", ms / 1000))
+                    }
+                    if (list.length() > 0) put(JSONObject().put("date", Device.today(dayStart)).put("usage", list))
+                }
+            })
+        }
         // 설치 앱 목록은 하루 한 번 (부모가 웹에서 허용/차단 앱을 고를 수 있게)
         if (prefs.lastAppsReport != Device.today()) {
             body.put("apps", JSONArray().apply {
@@ -238,7 +254,8 @@ class GuardService : LifecycleService() {
         }
         runCatching {
             api.report(body)
-            if (body.has("apps")) prefs.lastAppsReport = Device.today()
+            if (body.has("apps")) prefs.lastAppsReport = today
+            if (body.has("past")) prefs.lastPastReport = today
         }
     }
 
